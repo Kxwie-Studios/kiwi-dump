@@ -435,9 +435,13 @@ mod imp {
                 let protect = mbi.Protect;
                 let executable = is_executable_protect(protect);
                 let writable = is_writable_protect(protect);
+                let alloc_base = mbi.AllocationBase as u64;
                 let mapped_module = modules
                     .iter()
-                    .find(|m| base >= m.base && base < m.base.saturating_add(u64::from(m.size)))
+                    .find(|m| {
+                        (alloc_base != 0 && m.base == alloc_base)
+                            || (base >= m.base && base < m.base.saturating_add(u64::from(m.size)))
+                    })
                     .map(|m| m.name.clone());
 
                 out.push(MemoryRegion {

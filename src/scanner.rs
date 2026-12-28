@@ -82,27 +82,35 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
             rwx_regions += 1;
         }
 
-        if reg.mem_type == "IMAGE" && reg.mapped_module.is_none() {
-            let page_base = reg.base & !0xFFFF;
-            if seen_unlinked_bases.insert(page_base) {
-                unlinked_modules += 1;
-                let mapped_path = proc.mapped_file_name(reg.base);
-                anomalies.push(Anomaly {
-                    severity: "HIGH".to_string(),
-                    kind: "UNLINKED_PEB_MODULE".to_string(),
-                    address: reg.base,
-                    size: reg.size,
-                    module: mapped_path.clone(),
-                    entropy: None,
-                    summary: format!(
-                        "MEM_IMAGE region ({}) not linked in PEB module list",
-                        reg.protect
-                    ),
-                    details: mapped_path.unwrap_or_else(|| format!("Base 0x{:016x}", reg.base)),
-                    disasm_preview: Vec::new(),
-                    ioc_strings: Vec::new(),
-                    sample_hex: None,
-                });
+        if reg.mem_type == "IMAGE" && reg.mapped_module.is_none() && reg.executable {
+            let mapped_path = proc.mapped_file_name(reg.base);
+            let is_benign_image = mapped_path.as_deref().is_some_and(|p| {
+                let low = p.to_ascii_lowercase();
+                low.ends_with(".mui")
+                    || low.ends_with(".nls")
+                    || low.contains("\\windows\\assembly\\nativeimages_")
+            });
+            if !is_benign_image {
+                let page_base = reg.base & !0xFFFF;
+                if seen_unlinked_bases.insert(page_base) {
+                    unlinked_modules += 1;
+                    anomalies.push(Anomaly {
+                        severity: "HIGH".to_string(),
+                        kind: "UNLINKED_PEB_MODULE".to_string(),
+                        address: reg.base,
+                        size: reg.size,
+                        module: mapped_path.clone(),
+                        entropy: None,
+                        summary: format!(
+                            "Executable MEM_IMAGE region ({}) not linked in PEB module list",
+                            reg.protect
+                        ),
+                        details: mapped_path.unwrap_or_else(|| format!("Base 0x{:016x}", reg.base)),
+                        disasm_preview: Vec::new(),
+                        ioc_strings: Vec::new(),
+                        sample_hex: None,
+                    });
+                }
             }
             continue;
         }
