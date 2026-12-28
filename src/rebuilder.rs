@@ -2,8 +2,10 @@ use pe_lens::{analyze_bytes, AnalyzeOptions};
 
 use crate::iat::{append_rebuilt_iat_section, DiscoveredIat};
 use crate::pe_format::{
-    align_up_u32, align_up_usize, compute_pe_checksum, write_u32_le, write_u64_le, PeLayout,
-    DIR_SECURITY, IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
+    align_up_u32, align_up_usize, compute_pe_checksum, write_u16_le, write_u32_le, write_u64_le,
+    PeLayout, DIR_BASERELOC, DIR_BOUND_IMPORT, DIR_DEBUG, DIR_SECURITY, DIR_TLS,
+    IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE, IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE,
+    IMAGE_SCN_MEM_READ,
 };
 use crate::{blake3_hex, sha256_hex, PeLensSummary};
 
@@ -32,6 +34,7 @@ impl Default for RebuildOptions {
 
 #[derive(Debug, Clone)]
 pub struct RebuildOutput {
+    pub raw_input_size: usize,
     pub pe_bytes: Vec<u8>,
     pub effective_oep_rva: u32,
     pub sha256: String,
@@ -48,6 +51,7 @@ pub fn rebuild_pe_from_memory(
     discovered_iat: Option<&DiscoveredIat>,
     opts: &RebuildOptions,
 ) -> Result<RebuildOutput, String> {
+    let raw_input_size = mapped_dump.len();
     let layout = PeLayout::parse(mapped_dump)?;
     let mut notes = Vec::new();
 
@@ -77,18 +81,62 @@ pub fn rebuild_pe_from_memory(
         if rebuilt_layout.is_pe64 {
             write_u64_le(&mut out, rebuilt_layout.optional_offset + 24, base);
             notes.push(format!("Updated ImageBase to 0x{base:016x}"));
+        } else if base <= u64::from(u32::MAX) {
+            write_u32_le(&mut out, rebuilt_layout.optional_offset + 28, base as u32);
+            notes.push(format!("Updated PE32 ImageBase to 0x{:08x}", base as u32));
         }
     }
 
-    if opts.strip_security_dir && rebuilt_layout.num_data_dirs as usize > DIR_SECURITY {
-        let dir = rebuilt_layout.data_dirs[DIR_SECURITY];
-        if dir.rva != 0 || dir.size != 0 {
-            let off = rebuilt_layout.data_dirs_offset + DIR_SECURITY * 8;
-            write_u32_le(&mut out, off, 0);
-            write_u32_le(&mut out, off + 4, 0);
-            notes.push("Cleared invalidated Authenticode DIR_SECURITY entry".to_string());
+    let clear_dir = |buf: &mut [u8], dir_idx: usize, label: &str, notes: &mut Vec<String>| {
+        if rebuilt_layout.num_data_dirs as usize > dir_idx {
+            let dir = rebuilt_layout.data_dirs[dir_idx];
+            if dir.rva != 0 || dir.size != 0 {
+                let off = rebuilt_layout.data_dirs_offset + dir_idx * 8;
+                write_u32_le(buf, off, 0);
+                write_u32_le(buf, off + 4, 0);
+                notes.push(format!("Cleared stale {label} directory entry"));
+            }
         }
+    };
+
+    if opts.strip_security_dir {
+        clear_dir(&mut out, DIR_SECURITY, "DIR_SECURITY", &mut notes);
     }
+    clear_dir(&mut out, DIR_DEBUG, "DIR_DEBUG", &mut notes);
+    clear_dir(&mut out, DIR_BOUND_IMPORT, "DIR_BOUND_IMPORT", &mut notes);
+
+    let reloc_dir = rebuilt_layout.data_dirs[DIR_BASERELOC];
+    let reloc_zeroed = if reloc_dir.rva == 0 || reloc_dir.size < 8 {
+        true
+    } else if let Some(off) = rebuilt_layout.rva_to_offset(reloc_dir.rva, false, out.len()) {
+        let check_end = off.saturating_add(reloc_dir.size.min(64) as usize).min(out.len());
+        out[off..check_end].iter().all(|&b| b == 0)
+    } else {
+        true
+    };
+    if reloc_zeroed && (rebuilt_layout.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0 {
+        let updated = rebuilt_layout.dll_characteristics & !IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+        write_u16_le(&mut out, rebuilt_layout.optional_offset + 70, updated);
+        notes.push("Cleared DYNAMIC_BASE because .reloc table was discarded or empty in memory".to_string());
+    }
+
+    if rebuilt_layout.data_dirs[DIR_TLS].rva != 0 {
+        notes.push(format!(
+            "Image contains DIR_TLS at RVA 0x{:08x} (verify TLS callbacks in static analysis)",
+            rebuilt_layout.data_dirs[DIR_TLS].rva
+        ));
+    }
+
+    let max_img_end = rebuilt_layout
+        .sections
+        .iter()
+        .map(|s| {
+            let span = s.virtual_size.max(s.raw_size).max(1);
+            align_up_u32(s.virtual_address.saturating_add(span), rebuilt_layout.section_alignment)
+        })
+        .max()
+        .unwrap_or(rebuilt_layout.size_of_image);
+    write_u32_le(&mut out, rebuilt_layout.optional_offset + 56, max_img_end);
 
     let mut iat_rebuilt = false;
     let mut iat_dlls = 0usize;
@@ -150,6 +198,7 @@ pub fn rebuild_pe_from_memory(
     };
 
     Ok(RebuildOutput {
+        raw_input_size,
         sha256: sha256_hex(&out),
         blake3: blake3_hex(&out),
         pe_bytes: out,
@@ -162,8 +211,15 @@ pub fn rebuild_pe_from_memory(
     })
 }
 
-fn unmap_raw_align(mapped: &[u8], layout: &PeLayout, notes: &mut Vec<String>) -> Vec<u8> {
-    let mut out = mapped.to_vec();
+fn sorted_section_spans(layout: &PeLayout, total_len: usize) -> Vec<(usize, u32)> {
+    let mut order: Vec<(usize, u32)> = layout
+        .sections
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| (idx, s.virtual_address))
+        .collect();
+    order.sort_by_key(|&(_, va)| va);
+
     let max_needed = layout
         .sections
         .iter()
@@ -173,21 +229,34 @@ fn unmap_raw_align(mapped: &[u8], layout: &PeLayout, notes: &mut Vec<String>) ->
             va.saturating_add(vs)
         })
         .max()
-        .unwrap_or(out.len())
-        .min(out.len());
+        .unwrap_or(total_len)
+        .min(total_len);
 
-    for (idx, sec) in layout.sections.iter().enumerate() {
-        let next_va = layout
-            .sections
-            .get(idx + 1)
-            .map(|n| n.virtual_address)
+    let mut spans = vec![(0usize, 0u32); layout.sections.len()];
+    for (pos, &(idx, va)) in order.iter().enumerate() {
+        let next_va = order
+            .get(pos + 1)
+            .map(|&(_, nva)| nva)
             .unwrap_or(max_needed as u32);
-        let available = (out.len() as u32).saturating_sub(sec.virtual_address);
-        let span = if next_va > sec.virtual_address {
-            (next_va - sec.virtual_address).min(available)
+        let available = (total_len as u32).saturating_sub(va);
+        let sec = &layout.sections[idx];
+        let span = if next_va > va {
+            (next_va - va).min(available)
         } else {
             sec.virtual_size.max(sec.raw_size).min(available)
         };
+        spans[idx] = (idx, span);
+    }
+    spans
+}
+
+fn unmap_raw_align(mapped: &[u8], layout: &PeLayout, notes: &mut Vec<String>) -> Vec<u8> {
+    let mut out = mapped.to_vec();
+    let spans = sorted_section_spans(layout, out.len());
+
+    for (idx, sec) in layout.sections.iter().enumerate() {
+        let available = (out.len() as u32).saturating_sub(sec.virtual_address);
+        let span = spans[idx].1;
         let aligned_raw = align_up_u32(span, layout.file_alignment).min(available);
         write_u32_le(&mut out, sec.header_offset + 8, span.max(sec.virtual_size));
         write_u32_le(&mut out, sec.header_offset + 16, aligned_raw);
@@ -209,9 +278,10 @@ fn unmap_compact(mapped: &[u8], layout: &PeLayout, notes: &mut Vec<String>) -> V
     out[..copy_hdr].copy_from_slice(&mapped[..copy_hdr]);
     write_u32_le(&mut out, layout.optional_offset + 60, hdr_size as u32);
 
-    for sec in &layout.sections {
+    let spans = sorted_section_spans(layout, mapped.len());
+    for (idx, sec) in layout.sections.iter().enumerate() {
         let va = sec.virtual_address as usize;
-        let span = sec.virtual_size.max(sec.raw_size) as usize;
+        let span = spans[idx].1.max(sec.virtual_size).max(sec.raw_size) as usize;
         let slice = if va < mapped.len() {
             let end = va.saturating_add(span).min(mapped.len());
             &mapped[va..end]
@@ -234,6 +304,9 @@ fn unmap_compact(mapped: &[u8], layout: &PeLayout, notes: &mut Vec<String>) -> V
             out[start..start + copy_len].copy_from_slice(&slice[..copy_len]);
         }
 
+        if non_zero_len as u32 > sec.virtual_size {
+            write_u32_le(&mut out, sec.header_offset + 8, non_zero_len as u32);
+        }
         write_u32_le(&mut out, sec.header_offset + 16, raw_size as u32);
         write_u32_le(&mut out, sec.header_offset + 20, raw_off as u32);
     }

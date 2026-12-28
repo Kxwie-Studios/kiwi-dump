@@ -32,13 +32,40 @@ pub struct ModuleSpan {
     pub end: u64,
 }
 
+type PendingForwarder = (String, Option<String>, Vec<String>, u16, String);
+
 #[derive(Debug, Default, Clone)]
 pub struct ExportIndex {
     by_va: HashMap<u64, ResolvedExport>,
     by_dll_name: HashMap<(String, String), u64>,
     by_dll_ord: HashMap<(String, u16), u64>,
-    pending_forwarders: Vec<(String, Option<String>, u16, String)>,
+    pending_forwarders: Vec<PendingForwarder>,
     modules: Vec<ModuleSpan>,
+}
+
+fn dll_rank(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if lower == "kernel32.dll" || lower == "user32.dll" || lower == "advapi32.dll" || lower == "ws2_32.dll" {
+        3
+    } else if is_api_set(&lower) {
+        0
+    } else if lower == "kernelbase.dll" || lower == "ntdll.dll" {
+        1
+    } else {
+        2
+    }
+}
+
+fn api_set_hosts(target_key: &str) -> &'static [&'static str] {
+    if target_key.starts_with("api-ms-win-crt-") {
+        &["ucrtbase", "msvcrt"]
+    } else if target_key.starts_with("api-ms-win-security-") || target_key.starts_with("api-ms-win-service-") {
+        &["advapi32", "sechost", "kernelbase", "ntdll"]
+    } else if target_key.starts_with("api-ms-win-core-") || target_key.starts_with("ext-ms-win-") {
+        &["kernelbase", "kernel32", "ntdll", "ucrtbase"]
+    } else {
+        &[]
+    }
 }
 
 impl ExportIndex {
@@ -47,11 +74,14 @@ impl ExportIndex {
     }
 
     pub fn register_module_span(&mut self, name: impl Into<String>, base: u64, size: u32) {
-        self.modules.push(ModuleSpan {
-            name: name.into(),
-            base,
-            end: base.saturating_add(u64::from(size)),
-        });
+        let name = name.into();
+        if !self.modules.iter().any(|m| m.base == base) {
+            self.modules.push(ModuleSpan {
+                name,
+                base,
+                end: base.saturating_add(u64::from(size)),
+            });
+        }
     }
 
     pub fn add_synthetic_export(
@@ -91,7 +121,7 @@ impl ExportIndex {
         for exp in parsed {
             if let Some(fwd) = exp.forwarder {
                 self.pending_forwarders
-                    .push((exp.dll_name, exp.name, exp.ordinal, fwd));
+                    .push((exp.dll_name, exp.name, exp.aliases, exp.ordinal, fwd));
                 continue;
             }
             let va = base_va.saturating_add(u64::from(exp.rva));
@@ -99,11 +129,14 @@ impl ExportIndex {
             if let Some(ref sym) = exp.name {
                 self.by_dll_name.entry((dll_key.clone(), sym.clone())).or_insert(va);
             }
+            for alias in &exp.aliases {
+                self.by_dll_name.entry((dll_key.clone(), alias.clone())).or_insert(va);
+            }
             self.by_dll_ord.entry((dll_key, exp.ordinal)).or_insert(va);
 
             let should_insert = match self.by_va.get(&va) {
                 None => true,
-                Some(existing) => is_api_set(&existing.dll_name) && !is_api_set(&exp.dll_name),
+                Some(existing) => dll_rank(&exp.dll_name) > dll_rank(&existing.dll_name),
             };
             if should_insert {
                 self.by_va.insert(
@@ -122,31 +155,91 @@ impl ExportIndex {
     }
 
     pub fn finalize_forwarders(&mut self) {
-        let pending = std::mem::take(&mut self.pending_forwarders);
-        for (src_dll, src_name, src_ord, fwd) in pending {
-            let Some((target_dll_raw, target_sym)) = fwd.split_once('.') else {
-                continue;
-            };
-            let target_key = normalize_dll_key(target_dll_raw);
-            let target_va = if let Some(ord_str) = target_sym.strip_prefix('#') {
+        let mut remaining = std::mem::take(&mut self.pending_forwarders);
+        for _ in 0..4 {
+            if remaining.is_empty() {
+                break;
+            }
+            let mut next_round = Vec::new();
+            let mut progress = false;
+            for (src_dll, src_name, src_aliases, src_ord, fwd) in remaining {
+                let Some((target_dll_raw, target_sym)) = fwd.rsplit_once('.') else {
+                    continue;
+                };
+                let target_key = normalize_dll_key(target_dll_raw);
+                let target_va = self.lookup_target(&target_key, target_sym);
+                if let Some(va) = target_va {
+                    progress = true;
+                    let src_key = normalize_dll_key(&src_dll);
+                    if let Some(ref sym) = src_name {
+                        self.by_dll_name.entry((src_key.clone(), sym.clone())).or_insert(va);
+                    }
+                    for alias in &src_aliases {
+                        self.by_dll_name.entry((src_key.clone(), alias.clone())).or_insert(va);
+                    }
+                    self.by_dll_ord.entry((src_key, src_ord)).or_insert(va);
+
+                    let prefer_src = match self.by_va.get(&va) {
+                        None => true,
+                        Some(existing) => dll_rank(&src_dll) > dll_rank(&existing.dll_name),
+                    };
+                    if prefer_src {
+                        self.by_va.insert(
+                            va,
+                            ResolvedExport {
+                                dll_name: src_dll,
+                                name: src_name,
+                                ordinal: src_ord,
+                                va,
+                            },
+                        );
+                    }
+                } else {
+                    next_round.push((src_dll, src_name, src_aliases, src_ord, fwd));
+                }
+            }
+            remaining = next_round;
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    fn lookup_target(&self, target_key: &str, target_sym: &str) -> Option<u64> {
+        let direct = if let Some(ord_str) = target_sym.strip_prefix('#') {
+            ord_str
+                .parse::<u16>()
+                .ok()
+                .and_then(|o| self.by_dll_ord.get(&(target_key.to_string(), o)).copied())
+        } else {
+            self.by_dll_name
+                .get(&(target_key.to_string(), target_sym.to_string()))
+                .copied()
+        };
+        if direct.is_some() {
+            return direct;
+        }
+        for host in api_set_hosts(target_key) {
+            let found = if let Some(ord_str) = target_sym.strip_prefix('#') {
                 ord_str
                     .parse::<u16>()
                     .ok()
-                    .and_then(|o| self.by_dll_ord.get(&(target_key, o)).copied())
+                    .and_then(|o| self.by_dll_ord.get(&((*host).to_string(), o)).copied())
             } else {
                 self.by_dll_name
-                    .get(&(target_key, target_sym.to_string()))
+                    .get(&((*host).to_string(), target_sym.to_string()))
                     .copied()
             };
-            if let Some(va) = target_va {
-                self.by_va.entry(va).or_insert(ResolvedExport {
-                    dll_name: src_dll,
-                    name: src_name,
-                    ordinal: src_ord,
-                    va,
-                });
+            if found.is_some() {
+                return found;
             }
         }
+        None
+    }
+
+    pub fn lookup_expected(&self, dll_name: &str, api_name: &str) -> Option<u64> {
+        let key = normalize_dll_key(dll_name);
+        self.lookup_target(&key, api_name)
     }
 
     pub fn resolve(&self, va: u64) -> Option<&ResolvedExport> {
@@ -315,7 +408,7 @@ pub fn scan_iat_thunks_with_oep(
             resolved_slots.insert(seed, exp);
         }
         let mut cur = seed;
-        let mut null_gap = 0u32;
+        let mut gap = 0u32;
         while cur >= 8 {
             cur -= 8;
             if resolved_slots.contains_key(&cur) {
@@ -323,15 +416,15 @@ pub fn scan_iat_thunks_with_oep(
             }
             if let Some(exp) = resolve_slot(mapped_image, cur, exports) {
                 resolved_slots.insert(cur, exp);
-                null_gap = 0;
-            } else if read_u64_le(mapped_image, cur as usize).unwrap_or(1) == 0 && null_gap < 2 {
-                null_gap += 1;
+                gap = 0;
+            } else if gap < 4 && read_u64_le(mapped_image, cur as usize).unwrap_or(1) == 0 {
+                gap += 1;
             } else {
                 break;
             }
         }
         let mut cur = seed;
-        let mut null_gap = 0u32;
+        let mut gap = 0u32;
         while (cur as usize).saturating_add(16) <= mapped_image.len() {
             cur = cur.saturating_add(8);
             if resolved_slots.contains_key(&cur) {
@@ -339,9 +432,9 @@ pub fn scan_iat_thunks_with_oep(
             }
             if let Some(exp) = resolve_slot(mapped_image, cur, exports) {
                 resolved_slots.insert(cur, exp);
-                null_gap = 0;
-            } else if read_u64_le(mapped_image, cur as usize).unwrap_or(1) == 0 && null_gap < 2 {
-                null_gap += 1;
+                gap = 0;
+            } else if gap < 4 && read_u64_le(mapped_image, cur as usize).unwrap_or(1) == 0 {
+                gap += 1;
             } else {
                 break;
             }
@@ -352,11 +445,30 @@ pub fn scan_iat_thunks_with_oep(
         return DiscoveredIat::default();
     }
 
+    let mut clusters: Vec<Vec<(u32, ResolvedExport)>> = Vec::new();
+    for (rva, exp) in resolved_slots {
+        let same_cluster = clusters.last().and_then(|c| c.last()).is_some_and(|(prev_rva, _)| {
+            rva.saturating_sub(*prev_rva) <= 0x400
+        });
+        if same_cluster {
+            if let Some(c) = clusters.last_mut() {
+                c.push((rva, exp));
+            }
+        } else {
+            clusters.push(vec![(rva, exp)]);
+        }
+    }
+
+    let primary_cluster = clusters
+        .into_iter()
+        .max_by_key(|c| c.len())
+        .unwrap_or_default();
+
     let mut groups: Vec<ReconstructedDll> = Vec::new();
     let mut min_rva = u32::MAX;
     let mut max_end_rva = 0u32;
 
-    for (rva, exp) in resolved_slots {
+    for (rva, exp) in primary_cluster {
         min_rva = min_rva.min(rva);
         max_end_rva = max_end_rva.max(rva.saturating_add(8));
 
@@ -393,8 +505,8 @@ pub fn scan_iat_thunks_with_oep(
     DiscoveredIat {
         groups,
         total_thunks,
-        iat_start_rva: min_rva,
-        iat_size: max_end_rva.saturating_sub(min_rva),
+        iat_start_rva: if min_rva == u32::MAX { 0 } else { min_rva },
+        iat_size: max_end_rva.saturating_sub(if min_rva == u32::MAX { 0 } else { min_rva }),
         code_xrefs_found,
     }
 }
@@ -530,6 +642,11 @@ pub fn append_rebuilt_iat_section(
     );
 
     write_u16_le(pe_bytes, layout.coff_offset + 2, layout.num_sections + 1);
+    let required_hdr_end = align_up_usize(new_sec_header_off + 40, layout.file_alignment as usize) as u32;
+    if required_hdr_end > layout.size_of_headers && (required_hdr_end as usize) <= first_raw_off {
+        write_u32_le(pe_bytes, layout.optional_offset + 60, required_hdr_end);
+    }
+
     let new_size_of_image = align_up_u32(
         sec_va.saturating_add(sec_vsize.max(1)),
         layout.section_alignment,

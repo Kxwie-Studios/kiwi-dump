@@ -1,31 +1,52 @@
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 #[cfg(windows)]
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::diff::diff_scan_reports;
+use crate::iat::ExportIndex;
 use crate::rebuilder::RebuildOptions;
-use crate::scanner::{dump_process_image, scan_process};
+use crate::safety::check_trace_path_allowed;
+use crate::scanner::{build_live_export_index, dump_process_image, scan_process};
 use crate::tracer::{trace_and_unpack, TraceMode, TraceOptions};
 use crate::win_mem::{list_processes, LiveProcess, ProcessMemoryReader};
-use crate::{disassemble_slice, DumpSummary, ScanReport};
+use crate::yara::generate_yara_rule;
+use crate::{disassemble_slice_with_symbols, format_hex_bytes, DumpSummary, ScanReport};
 
 const UI_TEMPLATE: &str = include_str!("ui_template.html");
 const MAX_HEADER_LINES: usize = 64;
 const MAX_HEADER_LINE_BYTES: usize = 8192;
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 16;
+const MAX_CACHED_ARTIFACTS: usize = 8;
 
 #[derive(Default)]
 struct ServerCache {
-    last_dump_bytes: Option<(String, Vec<u8>)>,
+    artifacts: HashMap<String, (String, Vec<u8>)>,
+    artifact_order: VecDeque<String>,
     last_scan: Option<ScanReport>,
+    baseline_scan: Option<ScanReport>,
+    symbol_cache: Option<(u32, ExportIndex)>,
+}
+
+impl ServerCache {
+    fn store_artifact(&mut self, id: String, filename: String, bytes: Vec<u8>) {
+        self.artifacts.insert(id.clone(), (filename, bytes));
+        self.artifact_order.push_back(id);
+        while self.artifact_order.len() > MAX_CACHED_ARTIFACTS {
+            if let Some(old_id) = self.artifact_order.pop_front() {
+                self.artifacts.remove(&old_id);
+            }
+        }
+    }
 }
 
 pub fn generate_csrf_token() -> String {
@@ -46,7 +67,9 @@ pub fn render_ui_html(csrf: &str, initial_report: Option<&ScanReport>, offline: 
     let init_json = initial_report
         .and_then(|r| serde_json::to_string(r).ok())
         .unwrap_or_else(|| "null".to_string())
-        .replace("</", "<\\/");
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026");
     UI_TEMPLATE
         .replace("__KIWI_CSRF__", csrf)
         .replace("__KIWI_OFFLINE__", if offline { "true" } else { "false" })
@@ -86,9 +109,11 @@ pub fn start_background_server(
     let csrf_arc = Arc::new(csrf.clone());
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_clone = Arc::clone(&shutdown);
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let next_artifact_id = Arc::new(AtomicU64::new(1));
     let cache = Arc::new(Mutex::new(ServerCache {
-        last_dump_bytes: None,
         last_scan: initial_report,
+        ..ServerCache::default()
     }));
 
     let join = thread::spawn(move || {
@@ -98,14 +123,24 @@ pub fn start_background_server(
                     if shutdown_clone.load(Ordering::SeqCst) {
                         break;
                     }
+                    if active_conns.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNS {
+                        let mut s = stream;
+                        let _ = s.set_nonblocking(false);
+                        write_json_error(&mut s, 503, "Too many concurrent requests");
+                        continue;
+                    }
+                    active_conns.fetch_add(1, Ordering::SeqCst);
                     let csrf_c = Arc::clone(&csrf_arc);
                     let cache_c = Arc::clone(&cache);
                     let shut_c = Arc::clone(&shutdown_clone);
+                    let active_c = Arc::clone(&active_conns);
+                    let seq_c = Arc::clone(&next_artifact_id);
                     thread::spawn(move || {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                        handle_connection(stream, &csrf_c, &cache_c, &shut_c);
+                        handle_connection(stream, &csrf_c, &cache_c, &shut_c, &seq_c);
+                        active_c.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -157,7 +192,7 @@ fn launch_ui_window(url: &str, app_window: bool) {
                 if std::path::Path::new(bin).exists()
                     && Command::new(bin)
                         .arg(format!("--app={url}"))
-                        .arg("--window-size=1360,880")
+                        .arg("--window-size=1420,900")
                         .spawn()
                         .is_ok()
                 {
@@ -183,11 +218,35 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(without_port, "127.0.0.1" | "localhost" | "::1")
 }
 
+fn sanitize_download_name(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    if clean.is_empty() {
+        "artifact.bin".to_string()
+    } else {
+        clean
+    }
+}
+
+fn error_status_code(err: &str) -> u16 {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("refused") || lower.contains("access is denied") {
+        403
+    } else if lower.contains("not found") || lower.contains("invalid parameter") {
+        404
+    } else {
+        400
+    }
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     csrf: &str,
     cache: &Arc<Mutex<ServerCache>>,
     shutdown: &Arc<AtomicBool>,
+    next_artifact_id: &Arc<AtomicU64>,
 ) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
@@ -258,22 +317,20 @@ fn handle_connection(
 
     let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
     let params = parse_query(query_str);
+    let header_token = headers
+        .get("x-kiwi-dump-token")
+        .map(String::as_str)
+        .unwrap_or("");
 
-    if method == "POST" {
-        let provided = headers
-            .get("x-kiwi-dump-token")
-            .map(String::as_str)
-            .unwrap_or("");
-        if provided != csrf {
-            write_response(
-                &mut stream,
-                403,
-                "Forbidden",
-                "application/json",
-                br#"{"error":"Invalid or missing X-Kiwi-Dump-Token"}"#,
-            );
-            return;
-        }
+    if method == "POST" && header_token != csrf {
+        write_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            "application/json",
+            br#"{"error":"Invalid or missing X-Kiwi-Dump-Token"}"#,
+        );
+        return;
     }
 
     match (method, path) {
@@ -304,11 +361,56 @@ fn handle_connection(
                 Ok(report) => {
                     if let Ok(mut c) = cache.lock() {
                         c.last_scan = Some(report.clone());
+                        if c.symbol_cache.as_ref().map(|(p, _)| *p) != Some(pid) {
+                            c.symbol_cache = None;
+                        }
                     }
                     let body = serde_json::to_vec(&report).unwrap_or_else(|_| b"{}".to_vec());
                     write_response(&mut stream, 200, "OK", "application/json", &body);
                 }
-                Err(err) => write_json_error(&mut stream, 403, &err),
+                Err(err) => write_json_error(&mut stream, error_status_code(&err), &err),
+            }
+        }
+        ("POST", "/api/baseline") => {
+            let pinned = if let Ok(mut c) = cache.lock() {
+                if let Some(scan) = c.last_scan.clone() {
+                    let info = (scan.pid, scan.process_name.clone(), scan.scanned_at_unix);
+                    c.baseline_scan = Some(scan);
+                    Some(info)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((pid, name, ts)) = pinned {
+                let body = serde_json::json!({ "pid": pid, "process_name": name, "scanned_at_unix": ts })
+                    .to_string();
+                write_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
+            } else {
+                write_json_error(&mut stream, 400, "No scanned process to pin as baseline");
+            }
+        }
+        ("POST", "/api/diff") => {
+            let baseline = cache.lock().ok().and_then(|c| c.baseline_scan.clone());
+            let Some(base_rep) = baseline else {
+                write_json_error(&mut stream, 400, "No pinned baseline; click Pin Baseline first");
+                return;
+            };
+            let pid = params
+                .get("pid")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(base_rep.pid);
+            match scan_process(pid) {
+                Ok(cur_rep) => {
+                    let diff = diff_scan_reports(&base_rep, &cur_rep);
+                    if let Ok(mut c) = cache.lock() {
+                        c.last_scan = Some(cur_rep);
+                    }
+                    let body = serde_json::to_vec(&diff).unwrap_or_else(|_| b"{}".to_vec());
+                    write_response(&mut stream, 200, "OK", "application/json", &body);
+                }
+                Err(err) => write_json_error(&mut stream, error_status_code(&err), &err),
             }
         }
         ("POST", "/api/dump") => {
@@ -320,7 +422,7 @@ fn handle_connection(
             let oep = params
                 .get("oep")
                 .and_then(|v| parse_hex_u64(v))
-                .map(|v| v as u32);
+                .and_then(|v| u32::try_from(v).ok());
             let rebuild_iat = params
                 .get("rebuild_iat")
                 .map(|v| v != "0" && v != "false")
@@ -338,17 +440,22 @@ fn handle_connection(
 
             match dump_process_image(pid, base, rebuild_iat, &opts) {
                 Ok((rebuilt, iat, used_base)) => {
-                    let filename = format!("pid_{pid}_0x{used_base:x}_rebuilt.exe");
-                    let raw_size = rebuilt.pe_bytes.len();
+                    let filename = sanitize_download_name(&format!(
+                        "pid_{pid}_0x{used_base:x}_rebuilt.exe"
+                    ));
+                    let art_id = format!("art_{}", next_artifact_id.fetch_add(1, Ordering::SeqCst));
+                    let raw_size = rebuilt.raw_input_size;
+                    let rebuilt_size = rebuilt.pe_bytes.len();
                     if let Ok(mut c) = cache.lock() {
-                        c.last_dump_bytes = Some((filename, rebuilt.pe_bytes));
+                        c.store_artifact(art_id.clone(), filename, rebuilt.pe_bytes);
                     }
                     let summary = DumpSummary {
+                        artifact_id: Some(art_id),
                         pid,
                         base_address: used_base,
                         oep_rva: rebuilt.effective_oep_rva,
                         raw_size,
-                        rebuilt_size: raw_size,
+                        rebuilt_size,
                         sha256: rebuilt.sha256,
                         blake3: rebuilt.blake3,
                         iat_rebuilt: rebuilt.iat_rebuilt,
@@ -362,7 +469,7 @@ fn handle_connection(
                     let body = serde_json::to_vec(&summary).unwrap_or_else(|_| b"{}".to_vec());
                     write_response(&mut stream, 200, "OK", "application/json", &body);
                 }
-                Err(err) => write_json_error(&mut stream, 400, &err),
+                Err(err) => write_json_error(&mut stream, error_status_code(&err), &err),
             }
         }
         ("POST", "/api/trace") => {
@@ -372,14 +479,21 @@ fn handle_connection(
                 mode: Option<String>,
                 oep: Option<String>,
                 compact: Option<bool>,
+                rebuild_iat: Option<bool>,
+                timeout_ms: Option<u64>,
             }
             let Ok(req) = serde_json::from_slice::<TraceReq>(&body_buf) else {
                 write_json_error(&mut stream, 400, "Invalid JSON trace payload");
                 return;
             };
+            let sample_path = PathBuf::from(req.path.trim());
+            if let Err(err) = check_trace_path_allowed(&sample_path) {
+                write_json_error(&mut stream, 403, &err);
+                return;
+            }
             let mode = if let Some(ref oep_s) = req.oep {
-                if let Some(v) = parse_hex_u64(oep_s) {
-                    TraceMode::ExplicitOep(v as u32)
+                if let Some(v) = parse_hex_u64(oep_s).and_then(|v| u32::try_from(v).ok()) {
+                    TraceMode::ExplicitOep(v)
                 } else {
                     TraceMode::AutoOep
                 }
@@ -389,11 +503,10 @@ fn handle_connection(
                 TraceMode::AutoOep
             };
 
-            let sample_path = PathBuf::from(req.path.trim());
             let opts = TraceOptions {
                 mode,
-                rebuild_iat: true,
-                timeout_ms: 8000,
+                rebuild_iat: req.rebuild_iat.unwrap_or(true),
+                timeout_ms: req.timeout_ms.unwrap_or(8000).clamp(1000, 60_000),
                 rebuild: RebuildOptions {
                     compact: req.compact.unwrap_or(false),
                     ..RebuildOptions::default()
@@ -406,17 +519,20 @@ fn handle_connection(
                         .file_stem()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "sample".to_string());
-                    let filename = format!("{stem}_unpacked.exe");
-                    let size = out.rebuilt.pe_bytes.len();
+                    let filename = sanitize_download_name(&format!("{stem}_unpacked.exe"));
+                    let art_id = format!("art_{}", next_artifact_id.fetch_add(1, Ordering::SeqCst));
+                    let raw_size = out.rebuilt.raw_input_size;
+                    let rebuilt_size = out.rebuilt.pe_bytes.len();
                     if let Ok(mut c) = cache.lock() {
-                        c.last_dump_bytes = Some((filename, out.rebuilt.pe_bytes));
+                        c.store_artifact(art_id.clone(), filename, out.rebuilt.pe_bytes);
                     }
                     let summary = DumpSummary {
+                        artifact_id: Some(art_id),
                         pid: out.child_pid,
                         base_address: out.image_base,
                         oep_rva: out.captured_oep_rva,
-                        raw_size: size,
-                        rebuilt_size: size,
+                        raw_size,
+                        rebuilt_size,
                         sha256: out.rebuilt.sha256,
                         blake3: out.rebuilt.blake3,
                         iat_rebuilt: out.rebuilt.iat_rebuilt,
@@ -430,26 +546,73 @@ fn handle_connection(
                     let body = serde_json::to_vec(&summary).unwrap_or_else(|_| b"{}".to_vec());
                     write_response(&mut stream, 200, "OK", "application/json", &body);
                 }
-                Err(err) => write_json_error(&mut stream, 400, &err),
+                Err(err) => write_json_error(&mut stream, error_status_code(&err), &err),
             }
         }
         ("GET", "/api/dump/download") => {
-            let token_ok = params.get("token").map(String::as_str) == Some(csrf);
-            if !token_ok {
-                write_json_error(&mut stream, 403, "Invalid download token");
+            if header_token != csrf {
+                write_json_error(&mut stream, 403, "Invalid or missing X-Kiwi-Dump-Token");
                 return;
             }
-            let cached = cache.lock().ok().and_then(|c| c.last_dump_bytes.clone());
+            let cached = cache.lock().ok().and_then(|c| {
+                if let Some(id) = params.get("id") {
+                    c.artifacts.get(id).cloned()
+                } else {
+                    c.artifact_order
+                        .back()
+                        .and_then(|id| c.artifacts.get(id).cloned())
+                }
+            });
             if let Some((filename, bytes)) = cached {
+                let safe_name = sanitize_download_name(&filename);
                 let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{safe_name}\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
                     bytes.len()
                 );
                 let _ = stream.write_all(header.as_bytes());
                 let _ = stream.write_all(&bytes);
                 let _ = stream.flush();
             } else {
-                write_json_error(&mut stream, 404, "No dumped image available yet");
+                write_json_error(&mut stream, 404, "No dumped image available for that artifact id");
+            }
+        }
+        ("GET", "/api/report/yara") => {
+            if header_token != csrf {
+                write_json_error(&mut stream, 403, "Invalid or missing X-Kiwi-Dump-Token");
+                return;
+            }
+            let scan = cache.lock().ok().and_then(|c| c.last_scan.clone());
+            if let Some(rep) = scan {
+                let rule = generate_yara_rule(&rep);
+                write_response(&mut stream, 200, "OK", "text/plain; charset=utf-8", rule.as_bytes());
+            } else {
+                write_json_error(&mut stream, 404, "No scan report available yet");
+            }
+        }
+        ("GET", "/api/report/html") => {
+            if header_token != csrf {
+                write_json_error(&mut stream, 403, "Invalid or missing X-Kiwi-Dump-Token");
+                return;
+            }
+            let scan = cache.lock().ok().and_then(|c| c.last_scan.clone());
+            if let Some(rep) = scan {
+                let html = render_offline_html(&rep);
+                write_response(&mut stream, 200, "OK", "text/html; charset=utf-8", html.as_bytes());
+            } else {
+                write_json_error(&mut stream, 404, "No scan report available yet");
+            }
+        }
+        ("GET", "/api/report/json") => {
+            if header_token != csrf {
+                write_json_error(&mut stream, 403, "Invalid or missing X-Kiwi-Dump-Token");
+                return;
+            }
+            let scan = cache.lock().ok().and_then(|c| c.last_scan.clone());
+            if let Some(rep) = scan {
+                let body = serde_json::to_vec_pretty(&rep).unwrap_or_else(|_| b"{}".to_vec());
+                write_response(&mut stream, 200, "OK", "application/json", &body);
+            } else {
+                write_json_error(&mut stream, 404, "No scan report available yet");
             }
         }
         ("GET", "/api/mem") => {
@@ -469,11 +632,20 @@ fn handle_connection(
 
             match LiveProcess::open_for_read(pid) {
                 Ok(proc) => {
+                    let is_64 = proc.is_64();
                     let bytes = proc.read_bytes(addr, len);
-                    let disasm = disassemble_slice(&bytes[..bytes.len().min(192)], addr, true, 32);
+                    let exports = get_or_build_symbols(cache, pid, &proc);
+                    let disasm = disassemble_slice_with_symbols(
+                        &bytes[..bytes.len().min(256)],
+                        addr,
+                        is_64,
+                        48,
+                        Some(&exports),
+                    );
                     let resp = serde_json::json!({
                         "pid": pid,
                         "addr": format!("0x{addr:016x}"),
+                        "arch": proc.arch(),
                         "len": bytes.len(),
                         "bytes": bytes,
                         "disasm": disasm,
@@ -481,7 +653,59 @@ fn handle_connection(
                     let body = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
                     write_response(&mut stream, 200, "OK", "application/json", &body);
                 }
-                Err(err) => write_json_error(&mut stream, 403, &err),
+                Err(err) => write_json_error(&mut stream, error_status_code(&err), &err),
+            }
+        }
+        ("GET", "/api/mem/search") => {
+            let Some(pid) = params.get("pid").and_then(|v| v.parse::<u32>().ok()) else {
+                write_json_error(&mut stream, 400, "Missing pid");
+                return;
+            };
+            let Some(addr) = params.get("addr").and_then(|v| parse_hex_u64(v)) else {
+                write_json_error(&mut stream, 400, "Missing or invalid hex addr");
+                return;
+            };
+            let len = params
+                .get("len")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(65536)
+                .clamp(16, 2 * 1024 * 1024);
+            let mode = params.get("mode").map(String::as_str).unwrap_or("ascii");
+            let q = params.get("q").map(String::as_str).unwrap_or("");
+            let Some(needle) = build_search_needle(q, mode) else {
+                write_json_error(&mut stream, 400, "Invalid or empty search pattern");
+                return;
+            };
+
+            match LiveProcess::open_for_read(pid) {
+                Ok(proc) => {
+                    let bytes = proc.read_bytes(addr, len);
+                    let mut hits = Vec::new();
+                    if needle.len() <= bytes.len() {
+                        for (idx, w) in bytes.windows(needle.len()).enumerate() {
+                            if w == needle.as_slice() {
+                                let preview_end = (idx + 16).min(bytes.len());
+                                hits.push(serde_json::json!({
+                                    "va": format!("0x{:016x}", addr.saturating_add(idx as u64)),
+                                    "offset": format!("0x{idx:x}"),
+                                    "preview": format_hex_bytes(&bytes[idx..preview_end]),
+                                }));
+                                if hits.len() >= 64 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let resp = serde_json::json!({
+                        "pid": pid,
+                        "base": format!("0x{addr:016x}"),
+                        "scanned": bytes.len(),
+                        "hits": hits,
+                    });
+                    let body = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
+                    write_response(&mut stream, 200, "OK", "application/json", &body);
+                }
+                Err(err) => write_json_error(&mut stream, error_status_code(&err), &err),
             }
         }
         ("POST", "/api/shutdown") => {
@@ -492,6 +716,79 @@ fn handle_connection(
     }
 }
 
+fn get_or_build_symbols(
+    cache: &Arc<Mutex<ServerCache>>,
+    pid: u32,
+    proc: &LiveProcess,
+) -> ExportIndex {
+    if let Ok(c) = cache.lock() {
+        if let Some((cached_pid, ref idx)) = c.symbol_cache {
+            if cached_pid == pid {
+                return idx.clone();
+            }
+        }
+    }
+    let modules = proc.list_modules();
+    let idx = build_live_export_index(proc, &modules, 0);
+    if let Ok(mut c) = cache.lock() {
+        c.symbol_cache = Some((pid, idx.clone()));
+    }
+    idx
+}
+
+fn build_search_needle(q: &str, mode: &str) -> Option<Vec<u8>> {
+    let trimmed = q.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match mode {
+        "hex" => {
+            let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.is_empty() || compact.len() % 2 != 0 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(compact.len() / 2);
+            for i in (0..compact.len()).step_by(2) {
+                let b = u8::from_str_radix(&compact[i..i + 2], 16).ok()?;
+                out.push(b);
+            }
+            Some(out)
+        }
+        "utf16" => {
+            let mut out = Vec::with_capacity(trimmed.len() * 2);
+            for u in trimmed.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            Some(out)
+        }
+        _ => Some(trimmed.as_bytes().to_vec()),
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_query(q: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for pair in q.split('&') {
@@ -499,7 +796,7 @@ fn parse_query(q: &str) -> HashMap<String, String> {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        map.insert(k.to_string(), v.to_string());
+        map.insert(percent_decode(k), percent_decode(v));
     }
     map
 }
@@ -516,6 +813,7 @@ fn write_json_error(stream: &mut TcpStream, status: u16, msg: &str) {
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     write_response(stream, status, reason, "application/json", body.as_bytes());
@@ -529,7 +827,7 @@ fn write_response(
     body: &[u8],
 ) {
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());

@@ -9,8 +9,14 @@ pub const DIR_EXPORT: usize = 0;
 pub const DIR_IMPORT: usize = 1;
 pub const DIR_SECURITY: usize = 4;
 pub const DIR_BASERELOC: usize = 5;
+pub const DIR_DEBUG: usize = 6;
+pub const DIR_TLS: usize = 9;
+pub const DIR_LOAD_CONFIG: usize = 10;
 pub const DIR_BOUND_IMPORT: usize = 11;
 pub const DIR_IAT: usize = 12;
+pub const DIR_DELAY_IMPORT: usize = 13;
+
+pub const IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE: u16 = 0x0040;
 
 pub const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 pub const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
@@ -60,6 +66,7 @@ pub struct PeLayout {
     pub size_of_headers: u32,
     pub checksum: u32,
     pub checksum_offset: usize,
+    pub dll_characteristics: u16,
     pub num_data_dirs: u32,
     pub data_dirs: [DataDir; 16],
     pub sections: Vec<SectionInfo>,
@@ -121,18 +128,31 @@ impl PeLayout {
             )
         };
 
-        let section_alignment = read_u32_le(data, optional_offset + 32)?.max(0x1000);
-        let file_alignment = read_u32_le(data, optional_offset + 36)?.max(0x200);
+        let raw_sec_align = read_u32_le(data, optional_offset + 32)?;
+        let raw_file_align = read_u32_le(data, optional_offset + 36)?;
+        let file_alignment = if raw_file_align.is_power_of_two() && (0x200..=0x10000).contains(&raw_file_align) {
+            raw_file_align
+        } else {
+            0x200
+        };
+        let section_alignment = if raw_sec_align.is_power_of_two() && (0x200..=0x10_0000).contains(&raw_sec_align) {
+            raw_sec_align.max(file_alignment)
+        } else {
+            0x1000
+        };
         let size_of_image = read_u32_le(data, optional_offset + 56)?;
         let size_of_headers = read_u32_le(data, optional_offset + 60)?;
         let checksum_offset = optional_offset + 64;
         let checksum = read_u32_le(data, checksum_offset)?;
-        let num_data_dirs = read_u32_le(data, num_rva_off)?.min(16);
+        let dll_characteristics = read_u16_le(data, optional_offset + 70)?;
+        let declared_dirs = read_u32_le(data, num_rva_off)?.min(16);
+        let max_fit_dirs = (size_of_optional_header.saturating_sub(data_dirs_offset - optional_offset) / 8) as u32;
+        let num_data_dirs = declared_dirs.min(max_fit_dirs).min(16);
 
         let mut data_dirs = [DataDir::default(); 16];
         for (i, dir) in data_dirs.iter_mut().enumerate().take(num_data_dirs as usize) {
             let off = data_dirs_offset + i * 8;
-            if off + 8 <= optional_offset + size_of_optional_header && off + 8 <= data.len() {
+            if off + 8 <= data.len() {
                 dir.rva = read_u32_le(data, off)?;
                 dir.size = read_u32_le(data, off + 4)?;
             }
@@ -179,6 +199,7 @@ impl PeLayout {
             size_of_headers,
             checksum,
             checksum_offset,
+            dll_characteristics,
             num_data_dirs,
             data_dirs,
             sections,
@@ -221,6 +242,7 @@ impl PeLayout {
 pub struct ParsedExport {
     pub dll_name: String,
     pub name: Option<String>,
+    pub aliases: Vec<String>,
     pub ordinal: u16,
     pub rva: u32,
     pub forwarder: Option<String>,
@@ -261,7 +283,7 @@ pub fn parse_exports(
         return Vec::new();
     };
 
-    let mut name_by_index: Vec<Option<String>> = vec![None; num_funcs];
+    let mut names_by_index: Vec<Vec<String>> = vec![Vec::new(); num_funcs];
     if let (Some(names_off), Some(ords_off)) = (
         layout.rva_to_offset(names_rva, is_mapped, data.len()),
         layout.rva_to_offset(ords_rva, is_mapped, data.len()),
@@ -277,8 +299,8 @@ pub fn parse_exports(
             if ord_idx < num_funcs {
                 if let Some(s_off) = layout.rva_to_offset(str_rva, is_mapped, data.len()) {
                     if let Some(sym) = read_cstr(data, s_off, 256) {
-                        if name_by_index[ord_idx].is_none() {
-                            name_by_index[ord_idx] = Some(sym);
+                        if !names_by_index[ord_idx].contains(&sym) {
+                            names_by_index[ord_idx].push(sym);
                         }
                     }
                 }
@@ -288,7 +310,7 @@ pub fn parse_exports(
 
     let exp_end = dir.rva.saturating_add(dir.size);
     let mut out = Vec::with_capacity(num_funcs);
-    for (idx, maybe_name) in name_by_index.into_iter().enumerate() {
+    for (idx, mut all_names) in names_by_index.into_iter().enumerate() {
         let f_off = funcs_off.saturating_add(idx * 4);
         if f_off + 4 > data.len() {
             break;
@@ -305,9 +327,15 @@ pub fn parse_exports(
         } else {
             None
         };
+        let primary = if all_names.is_empty() {
+            None
+        } else {
+            Some(all_names.remove(0))
+        };
         out.push(ParsedExport {
             dll_name: dll_name.clone(),
-            name: maybe_name,
+            name: primary,
+            aliases: all_names,
             ordinal,
             rva,
             forwarder,
@@ -331,7 +359,12 @@ pub fn map_disk_image_and_relocate(
 
     for sec in &layout.sections {
         let raw_start = sec.raw_offset as usize;
-        let raw_end = raw_start.saturating_add(sec.raw_size as usize).min(disk_bytes.len());
+        let raw_span = if sec.virtual_size > 0 {
+            (sec.raw_size as usize).min(sec.virtual_size as usize)
+        } else {
+            sec.raw_size as usize
+        };
+        let raw_end = raw_start.saturating_add(raw_span).min(disk_bytes.len());
         let va_start = sec.virtual_address as usize;
         if raw_start < raw_end && va_start < mapped.len() {
             let copy_len = (raw_end - raw_start).min(mapped.len() - va_start);
@@ -397,51 +430,188 @@ pub fn collect_iat_byte_mask(mapped: &[u8], layout: &PeLayout) -> HashSet<u32> {
         let mut off = imp_dir.rva as usize;
         let end = off.saturating_add(imp_dir.size as usize).min(mapped.len());
         while off + 20 <= end {
+            let orig_ft = read_u32_le(mapped, off).unwrap_or(0);
             let name_rva = read_u32_le(mapped, off + 12).unwrap_or(0);
             let first_thunk = read_u32_le(mapped, off + 16).unwrap_or(0);
             if name_rva == 0 && first_thunk == 0 {
                 break;
             }
             if first_thunk != 0 {
-                let mut t_rva = first_thunk;
-                for _ in 0..8192 {
-                    let t_off = t_rva as usize;
-                    if t_off + ptr_size as usize > mapped.len() {
+                let probe_rva = if orig_ft != 0 { orig_ft } else { first_thunk };
+                let mut idx = 0u32;
+                while idx < 8192 {
+                    let p_off = probe_rva.saturating_add(idx * ptr_size) as usize;
+                    if p_off + ptr_size as usize > mapped.len() {
                         break;
                     }
                     let val = if layout.is_pe64 {
-                        read_u64_le(mapped, t_off).unwrap_or(0)
+                        read_u64_le(mapped, p_off).unwrap_or(0)
                     } else {
-                        u64::from(read_u32_le(mapped, t_off).unwrap_or(0))
+                        u64::from(read_u32_le(mapped, p_off).unwrap_or(0))
                     };
                     if val == 0 {
                         break;
                     }
+                    let slot = first_thunk.saturating_add(idx * ptr_size);
                     for b in 0..ptr_size {
-                        mask.insert(t_rva.saturating_add(b));
+                        mask.insert(slot.saturating_add(b));
                     }
-                    t_rva = t_rva.saturating_add(ptr_size);
+                    idx += 1;
                 }
             }
             off += 20;
         }
     }
+
+    let delay_dir = layout.data_dirs[DIR_DELAY_IMPORT];
+    if delay_dir.rva != 0 && delay_dir.size >= 32 {
+        let mut off = delay_dir.rva as usize;
+        let end = off.saturating_add(delay_dir.size as usize).min(mapped.len());
+        while off + 32 <= end {
+            let dll_name = read_u32_le(mapped, off + 4).unwrap_or(0);
+            let iat_rva = read_u32_le(mapped, off + 12).unwrap_or(0);
+            let int_rva = read_u32_le(mapped, off + 16).unwrap_or(0);
+            if dll_name == 0 && iat_rva == 0 {
+                break;
+            }
+            if iat_rva != 0 {
+                let probe = if int_rva != 0 { int_rva } else { iat_rva };
+                let mut idx = 0u32;
+                while idx < 4096 {
+                    let p_off = probe.saturating_add(idx * ptr_size) as usize;
+                    if p_off + ptr_size as usize > mapped.len() {
+                        break;
+                    }
+                    let val = if layout.is_pe64 {
+                        read_u64_le(mapped, p_off).unwrap_or(0)
+                    } else {
+                        u64::from(read_u32_le(mapped, p_off).unwrap_or(0))
+                    };
+                    if val == 0 {
+                        break;
+                    }
+                    let slot = iat_rva.saturating_add(idx * ptr_size);
+                    for b in 0..ptr_size {
+                        mask.insert(slot.saturating_add(b));
+                    }
+                    idx += 1;
+                }
+            }
+            off += 32;
+        }
+    }
+
+    if layout.is_pe64 {
+        collect_dvrt_byte_mask(mapped, layout, &mut mask);
+    }
+
     mask
+}
+
+fn collect_dvrt_byte_mask(mapped: &[u8], layout: &PeLayout, mask: &mut HashSet<u32>) {
+    let lc = layout.data_dirs[DIR_LOAD_CONFIG];
+    if lc.rva == 0 || lc.size < 0xE8 {
+        return;
+    }
+    let lc_off = lc.rva as usize;
+    if lc_off + 0xE8 > mapped.len() {
+        return;
+    }
+    let struct_size = read_u32_le(mapped, lc_off).unwrap_or(0) as usize;
+    if struct_size < 0xE8 {
+        return;
+    }
+    let dvrt_off = read_u32_le(mapped, lc_off + 0xE0).unwrap_or(0);
+    let dvrt_sec = read_u16_le(mapped, lc_off + 0xE4).unwrap_or(0);
+    if dvrt_sec == 0 || usize::from(dvrt_sec) > layout.sections.len() {
+        return;
+    }
+    let sec = &layout.sections[usize::from(dvrt_sec - 1)];
+    let tbl_rva = sec.virtual_address.saturating_add(dvrt_off) as usize;
+    if tbl_rva + 8 > mapped.len() {
+        return;
+    }
+    let version = read_u32_le(mapped, tbl_rva).unwrap_or(0);
+    let tbl_size = read_u32_le(mapped, tbl_rva + 4).unwrap_or(0) as usize;
+    if version != 1 || tbl_size < 16 || tbl_rva + 8 + tbl_size > mapped.len() {
+        return;
+    }
+
+    let mut cur = tbl_rva + 8;
+    let tbl_end = cur + tbl_size;
+    while cur + 12 <= tbl_end {
+        let symbol = read_u64_le(mapped, cur).unwrap_or(0);
+        let blk_size = read_u32_le(mapped, cur + 8).unwrap_or(0) as usize;
+        cur += 12;
+        if blk_size == 0 || cur + blk_size > tbl_end {
+            break;
+        }
+        let blk_end = cur + blk_size;
+        match symbol {
+            3 => {
+                let mut p = cur;
+                while p + 8 <= blk_end {
+                    let page_rva = read_u32_le(mapped, p).unwrap_or(0);
+                    let sz = read_u32_le(mapped, p + 4).unwrap_or(0) as usize;
+                    if sz < 8 || p + sz > blk_end {
+                        break;
+                    }
+                    let mut e = p + 8;
+                    while e + 4 <= p + sz {
+                        let entry = read_u32_le(mapped, e).unwrap_or(0);
+                        let off = entry & 0x0FFF;
+                        let rva = page_rva.saturating_add(off);
+                        for b in 0..8u32 {
+                            mask.insert(rva.saturating_add(b));
+                        }
+                        e += 4;
+                    }
+                    p += sz;
+                }
+            }
+            4 | 5 => {
+                let mut p = cur;
+                while p + 8 <= blk_end {
+                    let page_rva = read_u32_le(mapped, p).unwrap_or(0);
+                    let sz = read_u32_le(mapped, p + 4).unwrap_or(0) as usize;
+                    if sz < 8 || p + sz > blk_end {
+                        break;
+                    }
+                    let mut e = p + 8;
+                    while e + 2 <= p + sz {
+                        let entry = read_u16_le(mapped, e).unwrap_or(0);
+                        let off = u32::from(entry & 0x0FFF);
+                        let rva = page_rva.saturating_add(off);
+                        for b in 0..6u32 {
+                            mask.insert(rva.saturating_add(b));
+                        }
+                        e += 2;
+                    }
+                    p += sz;
+                }
+            }
+            _ => {}
+        }
+        cur = blk_end;
+    }
 }
 
 pub fn compute_pe_checksum(data: &[u8], checksum_field_offset: usize) -> u32 {
     let mut sum: u64 = 0;
     let mut idx = 0usize;
+    let skip_end = checksum_field_offset.saturating_add(4);
     while idx < data.len() {
-        if idx == checksum_field_offset || idx == checksum_field_offset + 2 {
-            idx += 2;
-            continue;
-        }
-        let lo = u64::from(data[idx]);
-        let hi = if idx + 1 < data.len() {
-            u64::from(data[idx + 1])
-        } else {
+        let lo = if idx >= checksum_field_offset && idx < skip_end {
             0
+        } else {
+            u64::from(data[idx])
+        };
+        let hi = if idx + 1 >= data.len()
+            || (idx + 1 >= checksum_field_offset && idx + 1 < skip_end)
+        {
+            0
+        } else {
+            u64::from(data[idx + 1])
         };
         let word = lo | (hi << 8);
         sum += word;

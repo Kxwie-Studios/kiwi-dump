@@ -47,17 +47,18 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
     use std::mem::size_of;
     use std::time::Instant;
 
-    use windows::core::PWSTR;
+    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, HANDLE, STATUS_BREAKPOINT,
         STATUS_GUARD_PAGE_VIOLATION, STATUS_SINGLE_STEP,
     };
     use windows::Win32::System::Diagnostics::Debug::{
-        ContinueDebugEvent, WaitForDebugEvent, CREATE_PROCESS_DEBUG_EVENT, DEBUG_EVENT,
-        EXCEPTION_DEBUG_EVENT, EXIT_PROCESS_DEBUG_EVENT, LOAD_DLL_DEBUG_EVENT,
+        ContinueDebugEvent, DebugActiveProcessStop, WaitForDebugEvent, CREATE_PROCESS_DEBUG_EVENT,
+        DEBUG_EVENT, EXCEPTION_DEBUG_EVENT, EXIT_PROCESS_DEBUG_EVENT, LOAD_DLL_DEBUG_EVENT,
     };
     use windows::Win32::System::Memory::{
-        VirtualProtectEx, PAGE_EXECUTE_READ, PAGE_GUARD, PAGE_PROTECTION_FLAGS,
+        VirtualProtectEx, VirtualQueryEx, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_GUARD,
+        PAGE_PROTECTION_FLAGS,
     };
     use windows::Win32::System::Threading::{
         CreateProcessW, TerminateProcess, DEBUG_ONLY_THIS_PROCESS, PROCESS_INFORMATION,
@@ -67,13 +68,17 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
     use crate::iat::scan_iat_thunks_with_oep;
     use crate::pe_format::{read_u64_le, PeLayout};
     use crate::rebuilder::rebuild_pe_from_memory;
+    use crate::safety::check_trace_path_allowed;
     use crate::scanner::build_live_export_index;
-    use crate::win_mem::{enumerate_modules, read_memory_resilient, LiveProcess};
+    use crate::win_mem::{detect_arch, enumerate_modules, read_memory_resilient, LiveProcess};
 
+    check_trace_path_allowed(sample_path)?;
     if !sample_path.exists() {
         return Err(format!("Sample not found: {}", sample_path.display()));
     }
 
+    let mut app_name: Vec<u16> = sample_path.to_string_lossy().encode_utf16().collect();
+    app_name.push(0);
     let mut cmdline: Vec<u16> = format!("\"{}\"", sample_path.display())
         .encode_utf16()
         .collect();
@@ -87,7 +92,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
 
     unsafe {
         CreateProcessW(
-            None,
+            PCWSTR(app_name.as_ptr()),
             PWSTR(cmdline.as_mut_ptr()),
             None,
             None,
@@ -102,6 +107,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
     }
 
     struct ChildGuard {
+        pid: u32,
         process: HANDLE,
         thread: HANDLE,
     }
@@ -109,6 +115,14 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
         fn drop(&mut self) {
             unsafe {
                 let _ = TerminateProcess(self.process, 0);
+                let _ = DebugActiveProcessStop(self.pid);
+                let mut ev = DEBUG_EVENT::default();
+                for _ in 0..8 {
+                    if WaitForDebugEvent(&mut ev, 0).is_err() {
+                        break;
+                    }
+                    let _ = ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+                }
                 let _ = CloseHandle(self.thread);
                 let _ = CloseHandle(self.process);
             }
@@ -116,10 +130,15 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
     }
 
     let child = ChildGuard {
+        pid: pi.dwProcessId,
         process: pi.hProcess,
         thread: pi.hThread,
     };
     let child_pid = pi.dwProcessId;
+    if detect_arch(child.process) == "x86 (WOW64)" {
+        return Err("32-bit WOW64 tracing is not supported; supply a 64-bit PE32+ executable".to_string());
+    }
+
     let started = Instant::now();
 
     let mut image_base: u64 = 0;
@@ -129,20 +148,74 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
     let mut ep_in_non_first_section = false;
     let mut loaded_dlls = 0usize;
     let mut initial_bp_seen = false;
+    let mut child_exited = false;
     let mut bp_addr: Option<u64> = None;
     let mut bp_orig_byte: u8 = 0;
     let mut vp_bp_addr: Option<u64> = None;
     let mut vp_orig_byte: u8 = 0;
-    let mut vp_ret_bp: Option<(u64, u8, u64, u64)> = None;
-    let mut rearm_vp_on_step = false;
-    let mut rearm_guard_on_step: Option<(u64, u64)> = None;
+    let mut va_bp_addr: Option<u64> = None;
+    let mut va_orig_byte: u8 = 0;
+
+    #[derive(Clone, Copy)]
+    enum PendingRetKind {
+        VirtualProtect { gva: u64, gsz: u64 },
+        VirtualAlloc { gsz: u64 },
+    }
+    let mut pending_ret_bps: HashMap<u32, (u64, u8, PendingRetKind)> = HashMap::new();
+    let mut rearm_bp_on_step: HashMap<u32, u64> = HashMap::new();
+    let mut rearm_guard_on_step: HashMap<u32, (u64, u64, PAGE_PROTECTION_FLAGS)> = HashMap::new();
+
     let mut guarded_ranges: Vec<(u64, u64, String)> = Vec::new();
     let mut ep_armed_for_auto_oep = false;
     let mut saved_prot: HashMap<u64, PAGE_PROTECTION_FLAGS> = HashMap::new();
-    let mut step_rearm_budget = 256u32;
+    let mut step_rearm_budget = 16_384u32;
 
     let mut captured_oep_rva: Option<u32> = None;
+    let mut captured_base_override: Option<u64> = None;
     let mut trigger_reason = String::new();
+
+    let arm_guard_range = |proc_h: HANDLE,
+                           va: u64,
+                           sz: u64,
+                           saved: &mut HashMap<u64, PAGE_PROTECTION_FLAGS>|
+     -> Option<(u64, u64)> {
+        let aligned_va = va & !0xFFF;
+        let end = va.saturating_add(sz);
+        let aligned_end = (end.saturating_add(0xFFF)) & !0xFFF;
+        let aligned_sz = aligned_end.saturating_sub(aligned_va).max(0x1000);
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let cur_prot = if unsafe {
+            VirtualQueryEx(
+                proc_h,
+                Some(aligned_va as *const c_void),
+                &mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        } > 0
+            && (mbi.Protect.0 & 0xFF) != 0
+        {
+            PAGE_PROTECTION_FLAGS(mbi.Protect.0 & 0xFF)
+        } else {
+            PAGE_EXECUTE_READ
+        };
+        let mut old = PAGE_PROTECTION_FLAGS(0);
+        if unsafe {
+            VirtualProtectEx(
+                proc_h,
+                aligned_va as *const c_void,
+                aligned_sz as usize,
+                cur_prot | PAGE_GUARD,
+                &mut old,
+            )
+        }
+        .is_ok()
+        {
+            saved.insert(aligned_va, cur_prot);
+            Some((aligned_va, aligned_sz))
+        } else {
+            None
+        }
+    };
 
     while started.elapsed().as_millis() < u128::from(opts.timeout_ms) {
         let mut ev = DEBUG_EVENT::default();
@@ -159,21 +232,20 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                 if let Ok(layout) = PeLayout::parse(&hdr) {
                     image_size = layout.size_of_image;
                     ep_rva = layout.entry_point_rva;
-                    let mut ep_sec_name = None;
+                    let mut ep_sec_idx: Option<usize> = None;
                     if let Some((idx, sec)) = layout.sections.iter().enumerate().find(|(_, s)| {
                         let span = s.virtual_size.max(s.raw_size).max(0x1000);
                         ep_rva >= s.virtual_address
                             && ep_rva < s.virtual_address.saturating_add(span)
                     }) {
-                        ep_sec_name = Some(sec.name.clone());
+                        ep_sec_idx = Some(idx);
                         let s_va = image_base.saturating_add(u64::from(sec.virtual_address));
                         let s_sz = u64::from(sec.virtual_size.max(sec.raw_size).max(0x1000));
                         ep_sec_range = (s_va, s_va.saturating_add(s_sz));
                         ep_in_non_first_section = idx > 0;
                     }
-                    for sec in &layout.sections {
-                        if sec.is_executable() && Some(sec.name.as_str()) != ep_sec_name.as_deref()
-                        {
+                    for (idx, sec) in layout.sections.iter().enumerate() {
+                        if sec.is_executable() && Some(idx) != ep_sec_idx {
                             let va = image_base.saturating_add(u64::from(sec.virtual_address));
                             let sz = u64::from(sec.virtual_size.max(sec.raw_size).max(0x1000));
                             guarded_ranges.push((va, sz, sec.name.clone()));
@@ -196,6 +268,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                 }
             }
             EXIT_PROCESS_DEBUG_EVENT => {
+                child_exited = true;
                 let _ = unsafe { ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE) };
                 break;
             }
@@ -243,30 +316,28 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                                     && (!guarded_ranges.is_empty() || ep_in_non_first_section)
                                 {
                                     ep_armed_for_auto_oep = true;
-                                    for (va, sz, _) in &guarded_ranges {
-                                        let mut old = PAGE_PROTECTION_FLAGS(0);
-                                        if unsafe {
-                                            VirtualProtectEx(
-                                                child.process,
-                                                *va as *const c_void,
-                                                *sz as usize,
-                                                PAGE_EXECUTE_READ | PAGE_GUARD,
-                                                &mut old,
-                                            )
-                                        }
-                                        .is_ok()
+                                    let initial = std::mem::take(&mut guarded_ranges);
+                                    for (va, sz, name) in initial {
+                                        if let Some((ava, asz)) =
+                                            arm_guard_range(child.process, va, sz, &mut saved_prot)
                                         {
-                                            saved_prot.insert(*va, old);
+                                            guarded_ranges.push((ava, asz, name));
                                         }
                                     }
-                                    if ep_in_non_first_section {
-                                        if let Some(vp_va) =
-                                            find_virtual_protect_va(child.process)
-                                        {
-                                            if let Ok(orig) = set_int3(child.process, vp_va) {
-                                                vp_bp_addr = Some(vp_va);
-                                                vp_orig_byte = orig;
-                                            }
+                                    if let Some(vp_va) =
+                                        find_kernelbase_export(child.process, "VirtualProtect")
+                                    {
+                                        if let Ok(orig) = set_int3(child.process, vp_va) {
+                                            vp_bp_addr = Some(vp_va);
+                                            vp_orig_byte = orig;
+                                        }
+                                    }
+                                    if let Some(va_va) =
+                                        find_kernelbase_export(child.process, "VirtualAlloc")
+                                    {
+                                        if let Ok(orig) = set_int3(child.process, va_va) {
+                                            va_bp_addr = Some(va_va);
+                                            va_orig_byte = orig;
                                         }
                                     }
                                 } else {
@@ -290,46 +361,116 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                                 && lp_addr < image_base.saturating_add(u64::from(image_size));
                             let in_stub = lp_addr >= ep_sec_range.0 && lp_addr < ep_sec_range.1;
 
-                            if is_exec && in_image && !in_stub {
+                            let mut armed_ret = false;
+                            if is_exec && (!in_stub) && (in_image || dw_size >= 0x1000) {
                                 let ret_bytes = read_memory_resilient(child.process, ctx.Rsp, 8);
                                 if let Ok(ret_va) = read_u64_le(&ret_bytes, 0) {
                                     if let Ok(ret_orig) = set_int3(child.process, ret_va) {
-                                        let guard_sz =
-                                            dw_size.clamp(0x1000, u64::from(image_size));
-                                        vp_ret_bp = Some((ret_va, ret_orig, lp_addr, guard_sz));
+                                        let guard_sz = dw_size.clamp(0x1000, 64 * 1024 * 1024);
+                                        pending_ret_bps.insert(
+                                            ev.dwThreadId,
+                                            (
+                                                ret_va,
+                                                ret_orig,
+                                                PendingRetKind::VirtualProtect {
+                                                    gva: lp_addr,
+                                                    gsz: guard_sz,
+                                                },
+                                            ),
+                                        );
+                                        armed_ret = true;
                                     }
                                 }
-                                let _ = write_thread_context(ev.dwThreadId, &ctx);
-                            } else {
-                                ctx.EFlags |= 0x100;
-                                rearm_vp_on_step = true;
-                                let _ = write_thread_context(ev.dwThreadId, &ctx);
                             }
+                            if !armed_ret {
+                                ctx.EFlags |= 0x100;
+                                rearm_bp_on_step.insert(ev.dwThreadId, exc_addr);
+                            }
+                            let _ = write_thread_context(ev.dwThreadId, &ctx);
                         }
-                    } else if let Some((ret_va, ret_orig, gva, gsz)) = vp_ret_bp {
+                    } else if va_bp_addr == Some(exc_addr) {
+                        let _ = restore_int3(child.process, exc_addr, va_orig_byte);
+                        if let Ok(mut ctx) = read_thread_context(ev.dwThreadId) {
+                            ctx.Rip = exc_addr;
+                            let dw_size = ctx.Rdx;
+                            let fl_prot = (ctx.R9 & 0xFF) as u32;
+                            let is_exec = matches!(fl_prot, 0x10 | 0x20 | 0x40 | 0x80);
+                            let mut armed_ret = false;
+                            if is_exec && dw_size >= 0x1000 {
+                                let ret_bytes = read_memory_resilient(child.process, ctx.Rsp, 8);
+                                if let Ok(ret_va) = read_u64_le(&ret_bytes, 0) {
+                                    if let Ok(ret_orig) = set_int3(child.process, ret_va) {
+                                        pending_ret_bps.insert(
+                                            ev.dwThreadId,
+                                            (
+                                                ret_va,
+                                                ret_orig,
+                                                PendingRetKind::VirtualAlloc {
+                                                    gsz: dw_size.clamp(0x1000, 64 * 1024 * 1024),
+                                                },
+                                            ),
+                                        );
+                                        armed_ret = true;
+                                    }
+                                }
+                            }
+                            if !armed_ret {
+                                ctx.EFlags |= 0x100;
+                                rearm_bp_on_step.insert(ev.dwThreadId, exc_addr);
+                            }
+                            let _ = write_thread_context(ev.dwThreadId, &ctx);
+                        }
+                    } else if let Some((ret_va, ret_orig, kind)) =
+                        pending_ret_bps.get(&ev.dwThreadId).copied()
+                    {
                         if exc_addr == ret_va {
+                            pending_ret_bps.remove(&ev.dwThreadId);
                             let _ = restore_int3(child.process, ret_va, ret_orig);
                             let _ = rewind_rip_one(ev.dwThreadId);
-                            vp_ret_bp = None;
 
-                            let mut old = PAGE_PROTECTION_FLAGS(0);
-                            if unsafe {
-                                VirtualProtectEx(
-                                    child.process,
-                                    gva as *const c_void,
-                                    gsz as usize,
-                                    PAGE_EXECUTE_READ | PAGE_GUARD,
-                                    &mut old,
-                                )
-                            }
-                            .is_ok()
-                            {
-                                saved_prot.insert(gva, old);
-                                guarded_ranges.push((gva, gsz, "unpacked".to_string()));
-                            }
-                            if let Some(vp_va) = vp_bp_addr {
-                                if let Ok(orig) = set_int3(child.process, vp_va) {
-                                    vp_orig_byte = orig;
+                            match kind {
+                                PendingRetKind::VirtualProtect { gva, gsz } => {
+                                    if let Some((ava, asz)) =
+                                        arm_guard_range(child.process, gva, gsz, &mut saved_prot)
+                                    {
+                                        let label = if ava >= image_base
+                                            && ava < image_base.saturating_add(u64::from(image_size))
+                                        {
+                                            "unpacked"
+                                        } else {
+                                            "virtual_alloc"
+                                        };
+                                        guarded_ranges.push((ava, asz, label.to_string()));
+                                    }
+                                    if let Some(vp_va) = vp_bp_addr {
+                                        if let Ok(orig) = set_int3(child.process, vp_va) {
+                                            vp_orig_byte = orig;
+                                        }
+                                    }
+                                }
+                                PendingRetKind::VirtualAlloc { gsz } => {
+                                    if let Ok(ctx) = read_thread_context(ev.dwThreadId) {
+                                        let alloc_va = ctx.Rax;
+                                        if alloc_va != 0 {
+                                            if let Some((ava, asz)) = arm_guard_range(
+                                                child.process,
+                                                alloc_va,
+                                                gsz,
+                                                &mut saved_prot,
+                                            ) {
+                                                guarded_ranges.push((
+                                                    ava,
+                                                    asz,
+                                                    "virtual_alloc".to_string(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if let Some(va_va) = va_bp_addr {
+                                        if let Ok(orig) = set_int3(child.process, va_va) {
+                                            va_orig_byte = orig;
+                                        }
+                                    }
                                 }
                             }
                         } else {
@@ -339,22 +480,25 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                         continue_status = DBG_EXCEPTION_NOT_HANDLED;
                     }
                 } else if code == STATUS_SINGLE_STEP {
-                    if rearm_vp_on_step {
-                        rearm_vp_on_step = false;
-                        if let Some(vp_va) = vp_bp_addr {
-                            if let Ok(orig) = set_int3(child.process, vp_va) {
+                    if let Some(bp_va) = rearm_bp_on_step.remove(&ev.dwThreadId) {
+                        if vp_bp_addr == Some(bp_va) {
+                            if let Ok(orig) = set_int3(child.process, bp_va) {
                                 vp_orig_byte = orig;
+                            }
+                        } else if va_bp_addr == Some(bp_va) {
+                            if let Ok(orig) = set_int3(child.process, bp_va) {
+                                va_orig_byte = orig;
                             }
                         }
                     }
-                    if let Some((gva, gsz)) = rearm_guard_on_step.take() {
+                    if let Some((gva, gsz, orig_prot)) = rearm_guard_on_step.remove(&ev.dwThreadId) {
                         let mut dummy = PAGE_PROTECTION_FLAGS(0);
                         let _ = unsafe {
                             VirtualProtectEx(
                                 child.process,
                                 gva as *const c_void,
                                 gsz as usize,
-                                PAGE_EXECUTE_READ | PAGE_GUARD,
+                                orig_prot | PAGE_GUARD,
                                 &mut dummy,
                             )
                         };
@@ -362,38 +506,55 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                 } else if code == STATUS_GUARD_PAGE_VIOLATION && ep_armed_for_auto_oep {
                     if let Ok(mut ctx) = read_thread_context(ev.dwThreadId) {
                         let rip = ctx.Rip;
-                        if let Some((_, _, sec_name)) = guarded_ranges
+                        if let Some((gva, _, sec_name)) = guarded_ranges
                             .iter()
                             .find(|(va, sz, _)| rip >= *va && rip < va.saturating_add(*sz))
+                            .cloned()
                         {
-                            for (gva, gsz, _) in &guarded_ranges {
-                                if let Some(&orig_prot) = saved_prot.get(gva) {
+                            for (rva, rsz, _) in &guarded_ranges {
+                                if let Some(&orig_prot) = saved_prot.get(rva) {
                                     let mut dummy = PAGE_PROTECTION_FLAGS(0);
                                     let _ = unsafe {
                                         VirtualProtectEx(
                                             child.process,
-                                            *gva as *const c_void,
-                                            *gsz as usize,
+                                            *rva as *const c_void,
+                                            *rsz as usize,
                                             orig_prot,
                                             &mut dummy,
                                         )
                                     };
                                 }
                             }
-                            let oep = rip.saturating_sub(image_base) as u32;
-                            captured_oep_rva = Some(oep);
-                            trigger_reason = format!(
-                                "PAGE_GUARD OEP transition into '{sec_name}' at RVA 0x{oep:08x}"
-                            );
+                            if rip >= image_base
+                                && rip < image_base.saturating_add(u64::from(image_size))
+                            {
+                                let oep = rip.saturating_sub(image_base) as u32;
+                                captured_oep_rva = Some(oep);
+                                trigger_reason = format!(
+                                    "PAGE_GUARD OEP transition into '{sec_name}' at RVA 0x{oep:08x}"
+                                );
+                            } else {
+                                captured_base_override = Some(gva);
+                                let oep = rip.saturating_sub(gva) as u32;
+                                captured_oep_rva = Some(oep);
+                                trigger_reason = format!(
+                                    "PAGE_GUARD OEP transition into VirtualAlloc region 0x{gva:016x} at RVA 0x{oep:08x}"
+                                );
+                            }
                             break;
                         } else if step_rearm_budget > 0 {
                             let fault_va = exc.ExceptionInformation[1] as u64;
                             if let Some((gva, gsz, _)) = guarded_ranges
                                 .iter()
-                                .find(|(va, sz, _)| fault_va >= *va && fault_va < va.saturating_add(*sz))
+                                .find(|(va, sz, _)| {
+                                    fault_va >= *va && fault_va < va.saturating_add(*sz)
+                                })
+                                .cloned()
                             {
+                                let orig_prot =
+                                    saved_prot.get(&gva).copied().unwrap_or(PAGE_EXECUTE_READ);
                                 step_rearm_budget -= 1;
-                                rearm_guard_on_step = Some((*gva, *gsz));
+                                rearm_guard_on_step.insert(ev.dwThreadId, (gva, gsz, orig_prot));
                                 ctx.EFlags |= 0x100;
                                 let _ = write_thread_context(ev.dwThreadId, &ctx);
                             }
@@ -415,21 +576,36 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
     if let Some(vp_va) = vp_bp_addr {
         let _ = restore_int3(child.process, vp_va, vp_orig_byte);
     }
-    if let Some((ret_va, ret_orig, _, _)) = vp_ret_bp {
+    if let Some(va_va) = va_bp_addr {
+        let _ = restore_int3(child.process, va_va, va_orig_byte);
+    }
+    for (_, (ret_va, ret_orig, _)) in pending_ret_bps {
         let _ = restore_int3(child.process, ret_va, ret_orig);
     }
 
+    if child_exited && captured_oep_rva.is_none() {
+        return Err("Traced child exited before OEP capture".to_string());
+    }
+    if image_base == 0 {
+        return Err("Traced child exited before image base was reported".to_string());
+    }
+
+    let dump_base = captured_base_override.unwrap_or(image_base);
     let final_oep = captured_oep_rva.unwrap_or(ep_rva);
     if trigger_reason.is_empty() {
         trigger_reason = format!("Fallback snapshot at RVA 0x{final_oep:08x}");
     }
 
-    if image_base == 0 {
-        return Err("Traced child exited before image base was reported".to_string());
-    }
+    let dump_size = if captured_base_override.is_some() {
+        let hdr = read_memory_resilient(child.process, dump_base, 0x2000);
+        PeLayout::parse(&hdr)
+            .map(|l| (l.size_of_image as usize).clamp(0x2000, 128 * 1024 * 1024))
+            .unwrap_or(0x10000)
+    } else {
+        (image_size as usize).clamp(0x2000, 128 * 1024 * 1024)
+    };
 
-    let dump_size = (image_size as usize).clamp(0x2000, 128 * 1024 * 1024);
-    let mapped_dump = read_memory_resilient(child.process, image_base, dump_size);
+    let mapped_dump = read_memory_resilient(child.process, dump_base, dump_size);
     let dump_layout = PeLayout::parse(&mapped_dump)?;
     let modules = enumerate_modules(child.process);
 
@@ -443,7 +619,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
             Some(sample_path.display().to_string()),
             child.process,
         )?;
-        let exports = build_live_export_index(&reader, &modules, image_base);
+        let exports = build_live_export_index(&reader, &modules, dump_base);
         scan_iat_thunks_with_oep(&mapped_dump, &dump_layout, &exports, Some(final_oep))
     } else {
         DiscoveredIat::default()
@@ -451,7 +627,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
 
     let mut rebuild_opts = opts.rebuild.clone();
     rebuild_opts.oep_rva = Some(final_oep);
-    rebuild_opts.update_image_base = Some(image_base);
+    rebuild_opts.update_image_base = Some(dump_base);
 
     let rebuilt = rebuild_pe_from_memory(
         &mapped_dump,
@@ -465,7 +641,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
 
     Ok(TraceOutcome {
         child_pid,
-        image_base,
+        image_base: dump_base,
         captured_oep_rva: final_oep,
         trigger_reason,
         loaded_dlls: loaded_dlls.max(modules.len()),
@@ -475,7 +651,10 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
 }
 
 #[cfg(windows)]
-fn find_virtual_protect_va(proc_handle: windows::Win32::Foundation::HANDLE) -> Option<u64> {
+fn find_kernelbase_export(
+    proc_handle: windows::Win32::Foundation::HANDLE,
+    sym_name: &str,
+) -> Option<u64> {
     use crate::pe_format::{parse_exports, PeLayout};
     use crate::win_mem::{enumerate_modules, read_memory_resilient};
 
@@ -485,11 +664,16 @@ fn find_virtual_protect_va(proc_handle: windows::Win32::Foundation::HANDLE) -> O
             .iter()
             .find(|m| m.name.eq_ignore_ascii_case(target))
         {
-            let img = read_memory_resilient(proc_handle, m.base, (m.size as usize).min(16 * 1024 * 1024));
+            let img = read_memory_resilient(
+                proc_handle,
+                m.base,
+                (m.size as usize).min(16 * 1024 * 1024),
+            );
             if let Ok(layout) = PeLayout::parse(&img) {
                 for exp in parse_exports(&img, &layout, true, &m.name) {
                     if exp.forwarder.is_none()
-                        && exp.name.as_deref() == Some("VirtualProtect")
+                        && (exp.name.as_deref() == Some(sym_name)
+                            || exp.aliases.iter().any(|a| a == sym_name))
                     {
                         return Some(m.base.saturating_add(u64::from(exp.rva)));
                     }

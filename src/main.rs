@@ -8,6 +8,7 @@ use kiwi_dump::scanner::{dump_process_image, scan_process};
 use kiwi_dump::server::{render_offline_html, serve_ui};
 use kiwi_dump::tracer::{trace_and_unpack, TraceMode, TraceOptions};
 use kiwi_dump::win_mem::list_processes;
+use kiwi_dump::yara::generate_yara_rule;
 use kiwi_dump::DumpSummary;
 
 fn main() {
@@ -45,12 +46,33 @@ USAGE:
   kiwi-dump                                  Launch local workstation app window
   kiwi-dump ui [--pid N] [--port N] [--browser] [--no-open]
   kiwi-dump ps [--json]                      List inspectable processes
-  kiwi-dump scan <pid> [--json] [--html report.html]
-  kiwi-dump dump <pid> [--base 0x...] [--oep 0x...] [--compact] [--no-iat] --out dumped.exe
-  kiwi-dump trace <sample.exe> [--mode ep|oep] [--oep 0x...] [--compact] [--no-iat] [--timeout-ms N] --out unpacked.exe
-  kiwi-dump rebuild <raw_mem.bin> [--oep 0x...] [--compact] --out fixed.exe",
+  kiwi-dump scan <pid> [--json] [--html report.html] [--yara rule.yar]
+  kiwi-dump dump <pid> [--base 0x...] [--oep 0x...] [--compact] [--no-iat] [--json] --out dumped.exe
+  kiwi-dump trace <sample.exe> [--mode ep|oep] [--oep 0x...] [--compact] [--no-iat] [--timeout-ms N] [--json] --out unpacked.exe
+  kiwi-dump rebuild <raw_mem.bin> [--oep 0x...] [--compact] [--json] --out fixed.exe",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn require_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
+    *i += 1;
+    match args.get(*i) {
+        Some(v) => v.as_str(),
+        None => {
+            eprintln!("error: missing value for {flag}");
+            process::exit(2);
+        }
+    }
+}
+
+fn parse_oep_rva(raw: &str) -> u32 {
+    match parse_hex_u64(raw).and_then(|v| u32::try_from(v).ok()) {
+        Some(v) => v,
+        None => {
+            eprintln!("error: invalid 32-bit hex OEP RVA '{raw}'");
+            process::exit(2);
+        }
+    }
 }
 
 fn cmd_ui(args: &[String]) {
@@ -62,16 +84,25 @@ fn cmd_ui(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--pid" => {
-                i += 1;
-                pid = args.get(i).and_then(|s| s.parse().ok());
+                let raw = require_arg(args, &mut i, "--pid");
+                pid = Some(raw.parse::<u32>().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --pid '{raw}'");
+                    process::exit(2);
+                }));
             }
             "--port" => {
-                i += 1;
-                port = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let raw = require_arg(args, &mut i, "--port");
+                port = raw.parse::<u16>().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --port '{raw}'");
+                    process::exit(2);
+                });
             }
             "--browser" => app_window = false,
             "--no-open" => open = false,
-            _ => {}
+            unknown => {
+                eprintln!("error: unknown flag '{unknown}'");
+                process::exit(2);
+            }
         }
         i += 1;
     }
@@ -82,7 +113,16 @@ fn cmd_ui(args: &[String]) {
 }
 
 fn cmd_ps(args: &[String]) {
-    let as_json = args.iter().any(|a| a == "--json");
+    let mut as_json = false;
+    for flag in args {
+        match flag.as_str() {
+            "--json" => as_json = true,
+            unknown => {
+                eprintln!("error: unknown flag '{unknown}'");
+                process::exit(2);
+            }
+        }
+    }
     match list_processes() {
         Ok(list) => {
             if as_json {
@@ -113,20 +153,22 @@ fn cmd_ps(args: &[String]) {
 
 fn cmd_scan(args: &[String]) {
     let Some(pid) = args.first().and_then(|s| s.parse::<u32>().ok()) else {
-        eprintln!("usage: kiwi-dump scan <pid> [--json] [--html report.html]");
+        eprintln!("usage: kiwi-dump scan <pid> [--json] [--html report.html] [--yara rule.yar]");
         process::exit(2);
     };
     let mut as_json = false;
     let mut html_out: Option<PathBuf> = None;
+    let mut yara_out: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => as_json = true,
-            "--html" => {
-                i += 1;
-                html_out = args.get(i).map(PathBuf::from);
+            "--html" => html_out = Some(PathBuf::from(require_arg(args, &mut i, "--html"))),
+            "--yara" => yara_out = Some(PathBuf::from(require_arg(args, &mut i, "--yara"))),
+            unknown => {
+                eprintln!("error: unknown flag '{unknown}'");
+                process::exit(2);
             }
-            _ => {}
         }
         i += 1;
     }
@@ -141,6 +183,14 @@ fn cmd_scan(args: &[String]) {
                 }
                 eprintln!("Wrote offline forensic report to {}", path.display());
             }
+            if let Some(path) = yara_out {
+                let rule = generate_yara_rule(&report);
+                if let Err(err) = fs::write(&path, rule) {
+                    eprintln!("failed writing YARA rule: {err}");
+                    process::exit(1);
+                }
+                eprintln!("Wrote YARA rule to {}", path.display());
+            }
             if as_json {
                 println!(
                     "{}",
@@ -148,22 +198,39 @@ fn cmd_scan(args: &[String]) {
                 );
             } else {
                 let s = &report.summary;
+                let m = &report.mitigations;
                 println!(
-                    "Process : {} (PID {}, {})",
+                    "Process     : {} (PID {}, {})",
                     report.process_name, report.pid, report.arch
                 );
-                println!("Verdict : {} ({}/100)", s.verdict, s.risk_score);
+                println!("Verdict     : {} ({}/100)", s.verdict, s.risk_score);
                 println!(
-                    "Regions : {} total, {} exec, {} unbacked exec, {} RWX",
-                    s.total_regions, s.executable_regions, s.unbacked_exec_regions, s.rwx_regions
+                    "Mitigations : DEP={} ASLR={} HighEnt={} CFG={} ACG={} CIG={}",
+                    m.dep_enabled,
+                    m.aslr_bottom_up,
+                    m.aslr_high_entropy,
+                    m.cfg_enabled,
+                    m.acg_prohibit_dynamic_code,
+                    m.cig_ms_signed_only
                 );
                 println!(
-                    "Hooks   : {} inline diffs, {} IAT detours",
-                    s.inline_hooks, s.iat_hooks
+                    "Regions     : {} total, {} exec, {} unbacked exec, {} RWX, {} unlinked PEB",
+                    s.total_regions,
+                    s.executable_regions,
+                    s.unbacked_exec_regions,
+                    s.rwx_regions,
+                    s.unlinked_modules
+                );
+                println!(
+                    "Hooks/Thr   : {} inline diffs, {} IAT detours, {} suspicious threads ({} total)",
+                    s.inline_hooks,
+                    s.iat_hooks,
+                    s.suspicious_threads,
+                    report.threads.len()
                 );
                 for a in &report.anomalies {
                     println!(
-                        "  [{}] {:<26} 0x{:016x}  {}",
+                        "  [{}] {:<28} 0x{:016x}  {}",
                         a.severity, a.kind, a.address, a.summary
                     );
                 }
@@ -192,7 +259,7 @@ fn cmd_scan(args: &[String]) {
 
 fn cmd_dump(args: &[String]) {
     let Some(pid) = args.first().and_then(|s| s.parse::<u32>().ok()) else {
-        eprintln!("usage: kiwi-dump dump <pid> [--base 0x...] [--oep 0x...] [--compact] [--no-iat] --out dumped.exe");
+        eprintln!("usage: kiwi-dump dump <pid> [--base 0x...] [--oep 0x...] [--compact] [--no-iat] [--json] --out dumped.exe");
         process::exit(2);
     };
     let mut base: Option<u64> = None;
@@ -206,21 +273,24 @@ fn cmd_dump(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--base" => {
-                i += 1;
-                base = args.get(i).and_then(|s| parse_hex_u64(s));
+                let raw = require_arg(args, &mut i, "--base");
+                base = Some(parse_hex_u64(raw).unwrap_or_else(|| {
+                    eprintln!("error: invalid hex --base '{raw}'");
+                    process::exit(2);
+                }));
             }
             "--oep" => {
-                i += 1;
-                oep = args.get(i).and_then(|s| parse_hex_u64(s)).map(|v| v as u32);
+                let raw = require_arg(args, &mut i, "--oep");
+                oep = Some(parse_oep_rva(raw));
             }
             "--compact" => compact = true,
             "--no-iat" => rebuild_iat = false,
             "--json" => as_json = true,
-            "--out" | "-o" => {
-                i += 1;
-                out_path = args.get(i).map(PathBuf::from);
+            "--out" | "-o" => out_path = Some(PathBuf::from(require_arg(args, &mut i, "--out"))),
+            unknown => {
+                eprintln!("error: unknown flag '{unknown}'");
+                process::exit(2);
             }
-            _ => {}
         }
         i += 1;
     }
@@ -239,10 +309,11 @@ fn cmd_dump(args: &[String]) {
                 process::exit(1);
             }
             let summary = DumpSummary {
+                artifact_id: None,
                 pid,
                 base_address: used_base,
                 oep_rva: rebuilt.effective_oep_rva,
-                raw_size: rebuilt.pe_bytes.len(),
+                raw_size: rebuilt.raw_input_size,
                 rebuilt_size: rebuilt.pe_bytes.len(),
                 sha256: rebuilt.sha256,
                 blake3: rebuilt.blake3,
@@ -262,9 +333,10 @@ fn cmd_dump(args: &[String]) {
             } else {
                 println!("Wrote rebuilt PE32+ to {}", out_path.display());
                 println!(
-                    "Base=0x{:016x} OEP=0x{:08x} Size={} bytes IAT={} DLLs / {} thunks",
+                    "Base=0x{:016x} OEP=0x{:08x} Size={} -> {} bytes IAT={} DLLs / {} thunks",
                     summary.base_address,
                     summary.oep_rva,
+                    summary.raw_size,
                     summary.rebuilt_size,
                     summary.iat_dlls,
                     summary.iat_thunks
@@ -286,7 +358,7 @@ fn cmd_dump(args: &[String]) {
 
 fn cmd_trace(args: &[String]) {
     let Some(sample) = args.first().map(PathBuf::from) else {
-        eprintln!("usage: kiwi-dump trace <sample.exe> [--mode ep|oep] [--oep 0x...] [--compact] [--no-iat] [--timeout-ms N] --out unpacked.exe");
+        eprintln!("usage: kiwi-dump trace <sample.exe> [--mode ep|oep] [--oep 0x...] [--compact] [--no-iat] [--timeout-ms N] [--json] --out unpacked.exe");
         process::exit(2);
     };
 
@@ -294,39 +366,42 @@ fn cmd_trace(args: &[String]) {
     let mut compact = false;
     let mut rebuild_iat = true;
     let mut timeout_ms = 8000u64;
+    let mut as_json = false;
     let mut out_path: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--mode" => {
-                i += 1;
-                if let Some(m) = args.get(i) {
-                    mode = match m.as_str() {
-                        "ep" => TraceMode::EntryPoint,
-                        _ => TraceMode::AutoOep,
-                    };
-                }
+                let raw = require_arg(args, &mut i, "--mode");
+                mode = match raw {
+                    "ep" => TraceMode::EntryPoint,
+                    "oep" => TraceMode::AutoOep,
+                    other => {
+                        eprintln!("error: invalid --mode '{other}' (expected 'ep' or 'oep')");
+                        process::exit(2);
+                    }
+                };
             }
             "--oep" => {
-                i += 1;
-                if let Some(r) = args.get(i).and_then(|s| parse_hex_u64(s)) {
-                    mode = TraceMode::ExplicitOep(r as u32);
-                }
+                let raw = require_arg(args, &mut i, "--oep");
+                mode = TraceMode::ExplicitOep(parse_oep_rva(raw));
             }
             "--compact" => compact = true,
             "--no-iat" => rebuild_iat = false,
+            "--json" => as_json = true,
             "--timeout-ms" => {
-                i += 1;
-                if let Some(t) = args.get(i).and_then(|s| s.parse().ok()) {
-                    timeout_ms = t;
-                }
+                let raw = require_arg(args, &mut i, "--timeout-ms");
+                timeout_ms = raw.parse::<u64>().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --timeout-ms '{raw}'");
+                    process::exit(2);
+                });
             }
-            "--out" | "-o" => {
-                i += 1;
-                out_path = args.get(i).map(PathBuf::from);
+            "--out" | "-o" => out_path = Some(PathBuf::from(require_arg(args, &mut i, "--out"))),
+            unknown => {
+                eprintln!("error: unknown flag '{unknown}'");
+                process::exit(2);
             }
-            _ => {}
         }
         i += 1;
     }
@@ -348,27 +423,52 @@ fn cmd_trace(args: &[String]) {
                 eprintln!("failed writing {}: {err}", out_path.display());
                 process::exit(1);
             }
-            println!("Unpacked {} -> {}", sample.display(), out_path.display());
-            println!("Trigger : {}", res.trigger_reason);
-            println!(
-                "Image   : base=0x{:016x} OEP=0x{:08x} DLLs={} size={} bytes",
-                res.image_base,
-                res.captured_oep_rva,
-                res.loaded_dlls,
-                res.rebuilt.pe_bytes.len()
-            );
-            println!(
-                "IAT     : rebuilt={} ({} DLLs, {} thunks, {} RIP-relative xrefs)",
-                res.rebuilt.iat_rebuilt,
-                res.rebuilt.iat_dlls,
-                res.rebuilt.iat_thunks,
-                res.discovered_iat.code_xrefs_found
-            );
-            if let Some(pl) = res.rebuilt.pe_lens {
+            if as_json {
+                let summary = DumpSummary {
+                    artifact_id: None,
+                    pid: res.child_pid,
+                    base_address: res.image_base,
+                    oep_rva: res.captured_oep_rva,
+                    raw_size: res.rebuilt.raw_input_size,
+                    rebuilt_size: res.rebuilt.pe_bytes.len(),
+                    sha256: res.rebuilt.sha256,
+                    blake3: res.rebuilt.blake3,
+                    iat_rebuilt: res.rebuilt.iat_rebuilt,
+                    iat_dlls: res.rebuilt.iat_dlls,
+                    iat_thunks: res.rebuilt.iat_thunks,
+                    iat_groups: res.discovered_iat.groups,
+                    pe_lens: res.rebuilt.pe_lens,
+                    notes: res.rebuilt.notes,
+                    trigger_reason: Some(res.trigger_reason),
+                };
                 println!(
-                    "pe-lens : verdict={} ({}/100) sections={} imports={} DLLs ({} funcs) checksum_valid={}",
-                    pl.verdict, pl.triage_score, pl.sections, pl.import_dlls, pl.import_functions, pl.checksum_valid
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
                 );
+            } else {
+                println!("Unpacked {} -> {}", sample.display(), out_path.display());
+                println!("Trigger : {}", res.trigger_reason);
+                println!(
+                    "Image   : base=0x{:016x} OEP=0x{:08x} DLLs={} size={} -> {} bytes",
+                    res.image_base,
+                    res.captured_oep_rva,
+                    res.loaded_dlls,
+                    res.rebuilt.raw_input_size,
+                    res.rebuilt.pe_bytes.len()
+                );
+                println!(
+                    "IAT     : rebuilt={} ({} DLLs, {} thunks, {} RIP-relative xrefs)",
+                    res.rebuilt.iat_rebuilt,
+                    res.rebuilt.iat_dlls,
+                    res.rebuilt.iat_thunks,
+                    res.discovered_iat.code_xrefs_found
+                );
+                if let Some(pl) = res.rebuilt.pe_lens {
+                    println!(
+                        "pe-lens : verdict={} ({}/100) sections={} imports={} DLLs ({} funcs) checksum_valid={}",
+                        pl.verdict, pl.triage_score, pl.sections, pl.import_dlls, pl.import_functions, pl.checksum_valid
+                    );
+                }
             }
         }
         Err(err) => {
@@ -380,25 +480,27 @@ fn cmd_trace(args: &[String]) {
 
 fn cmd_rebuild(args: &[String]) {
     let Some(input) = args.first().map(PathBuf::from) else {
-        eprintln!("usage: kiwi-dump rebuild <raw_mem.bin> [--oep 0x...] [--compact] --out fixed.exe");
+        eprintln!("usage: kiwi-dump rebuild <raw_mem.bin> [--oep 0x...] [--compact] [--json] --out fixed.exe");
         process::exit(2);
     };
     let mut oep: Option<u32> = None;
     let mut compact = false;
+    let mut as_json = false;
     let mut out_path: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--oep" => {
-                i += 1;
-                oep = args.get(i).and_then(|s| parse_hex_u64(s)).map(|v| v as u32);
+                let raw = require_arg(args, &mut i, "--oep");
+                oep = Some(parse_oep_rva(raw));
             }
             "--compact" => compact = true,
-            "--out" | "-o" => {
-                i += 1;
-                out_path = args.get(i).map(PathBuf::from);
+            "--json" => as_json = true,
+            "--out" | "-o" => out_path = Some(PathBuf::from(require_arg(args, &mut i, "--out"))),
+            unknown => {
+                eprintln!("error: unknown flag '{unknown}'");
+                process::exit(2);
             }
-            _ => {}
         }
         i += 1;
     }
@@ -422,19 +524,44 @@ fn cmd_rebuild(args: &[String]) {
                 eprintln!("failed writing {}: {err}", out_path.display());
                 process::exit(1);
             }
-            println!(
-                "Rebuilt {} -> {} (OEP=0x{:08x}, {} bytes, sha256={})",
-                input.display(),
-                out_path.display(),
-                res.effective_oep_rva,
-                res.pe_bytes.len(),
-                res.sha256
-            );
-            if let Some(pl) = res.pe_lens {
+            if as_json {
+                let summary = DumpSummary {
+                    artifact_id: None,
+                    pid: 0,
+                    base_address: 0,
+                    oep_rva: res.effective_oep_rva,
+                    raw_size: res.raw_input_size,
+                    rebuilt_size: res.pe_bytes.len(),
+                    sha256: res.sha256,
+                    blake3: res.blake3,
+                    iat_rebuilt: res.iat_rebuilt,
+                    iat_dlls: res.iat_dlls,
+                    iat_thunks: res.iat_thunks,
+                    iat_groups: Vec::new(),
+                    pe_lens: res.pe_lens,
+                    notes: res.notes,
+                    trigger_reason: None,
+                };
                 println!(
-                    "pe-lens : verdict={} ({}/100) sections={} checksum_valid={}",
-                    pl.verdict, pl.triage_score, pl.sections, pl.checksum_valid
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
                 );
+            } else {
+                println!(
+                    "Rebuilt {} -> {} (OEP=0x{:08x}, {} -> {} bytes, sha256={})",
+                    input.display(),
+                    out_path.display(),
+                    res.effective_oep_rva,
+                    res.raw_input_size,
+                    res.pe_bytes.len(),
+                    res.sha256
+                );
+                if let Some(pl) = res.pe_lens {
+                    println!(
+                        "pe-lens : verdict={} ({}/100) sections={} checksum_valid={}",
+                        pl.verdict, pl.triage_score, pl.sections, pl.checksum_valid
+                    );
+                }
             }
         }
         Err(err) => {

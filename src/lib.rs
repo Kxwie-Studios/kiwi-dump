@@ -1,3 +1,4 @@
+pub mod diff;
 pub mod iat;
 pub mod pe_format;
 pub mod rebuilder;
@@ -6,8 +7,11 @@ pub mod scanner;
 pub mod server;
 pub mod tracer;
 pub mod win_mem;
+pub mod yara;
 
 use serde::{Deserialize, Serialize};
+
+use crate::iat::ExportIndex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessEntry {
@@ -38,6 +42,29 @@ pub struct LoadedModule {
     pub base: u64,
     pub size: u32,
     pub entry_point: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProcessMitigations {
+    pub dep_enabled: bool,
+    pub aslr_bottom_up: bool,
+    pub aslr_force_relocate: bool,
+    pub aslr_high_entropy: bool,
+    pub cfg_enabled: bool,
+    pub acg_prohibit_dynamic_code: bool,
+    pub cig_ms_signed_only: bool,
+    pub extension_point_disable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadFinding {
+    pub tid: u32,
+    pub start_address: u64,
+    pub current_rip: Option<u64>,
+    pub owner_module: Option<String>,
+    pub start_symbol: Option<String>,
+    pub suspicious: bool,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +103,8 @@ pub struct Anomaly {
     pub details: String,
     pub disasm_preview: Vec<String>,
     pub ioc_strings: Vec<String>,
+    #[serde(default)]
+    pub sample_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +115,8 @@ pub struct ScanSummary {
     pub rwx_regions: usize,
     pub inline_hooks: usize,
     pub iat_hooks: usize,
+    pub suspicious_threads: usize,
+    pub unlinked_modules: usize,
     pub high_severity: usize,
     pub medium_severity: usize,
     pub risk_score: u32,
@@ -99,8 +130,10 @@ pub struct ScanReport {
     pub process_path: Option<String>,
     pub arch: String,
     pub scanned_at_unix: u64,
+    pub mitigations: ProcessMitigations,
     pub summary: ScanSummary,
     pub modules: Vec<LoadedModule>,
+    pub threads: Vec<ThreadFinding>,
     pub regions: Vec<MemoryRegion>,
     pub anomalies: Vec<Anomaly>,
     pub hook_diffs: Vec<HookDiff>,
@@ -121,6 +154,7 @@ pub struct PeLensSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DumpSummary {
+    pub artifact_id: Option<String>,
     pub pid: u32,
     pub base_address: u64,
     pub oep_rva: u32,
@@ -142,13 +176,41 @@ pub struct DisasmLine {
     pub va: String,
     pub bytes: String,
     pub text: String,
+    pub target_va: Option<String>,
     pub note: Option<String>,
 }
 
 pub fn disassemble_slice(bytes: &[u8], base_va: u64, is_64: bool, max_insns: usize) -> Vec<DisasmLine> {
+    disassemble_slice_with_symbols(bytes, base_va, is_64, max_insns, None)
+}
+
+pub fn disassemble_slice_with_symbols(
+    bytes: &[u8],
+    base_va: u64,
+    is_64: bool,
+    max_insns: usize,
+    exports: Option<&ExportIndex>,
+) -> Vec<DisasmLine> {
     pe_lens::disasm::disassemble_entry(bytes, 0, base_va, is_64, max_insns)
         .into_iter()
         .map(|insn| {
+            let target_u64 = extract_target_va(&insn.mnemonic, &insn.operands);
+            let target_va = target_u64.map(|v| format!("0x{v:016x}"));
+            let sym_note = target_u64.and_then(|va| {
+                exports.and_then(|idx| {
+                    if let Some(exp) = idx.resolve(va) {
+                        Some(format!("{}!{}", exp.dll_name, exp.display_api()))
+                    } else {
+                        idx.module_for_va(va)
+                            .map(|m| format!("{}+0x{:x}", m.name, va.saturating_sub(m.base)))
+                    }
+                })
+            });
+            let note = match (sym_note, insn.note) {
+                (Some(s), Some(n)) => Some(format!("{s} | {n}")),
+                (Some(s), None) => Some(s),
+                (None, n) => n,
+            };
             let text = if insn.operands.is_empty() {
                 insn.mnemonic
             } else {
@@ -158,10 +220,28 @@ pub fn disassemble_slice(bytes: &[u8], base_va: u64, is_64: bool, max_insns: usi
                 va: format!("0x{:016x}", insn.va),
                 bytes: insn.bytes_hex,
                 text,
-                note: insn.note,
+                target_va,
+                note,
             }
         })
         .collect()
+}
+
+fn extract_target_va(mnemonic: &str, operands: &str) -> Option<u64> {
+    let m = mnemonic.trim().to_ascii_lowercase();
+    let is_branch = m == "call" || m.starts_with('j') || m.starts_with("loop");
+    if !is_branch {
+        return None;
+    }
+    let idx = operands.find("0x")?;
+    let hex_part: String = operands[idx + 2..]
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
+    if hex_part.len() < 4 {
+        return None;
+    }
+    u64::from_str_radix(&hex_part, 16).ok()
 }
 
 pub fn disassemble_compact(bytes: &[u8], base_va: u64, is_64: bool, max_insns: usize) -> Vec<String> {
@@ -176,8 +256,10 @@ pub fn disassemble_compact(bytes: &[u8], base_va: u64, is_64: bool, max_insns: u
 
 pub fn extract_region_strings(data: &[u8], max_items: usize) -> Vec<String> {
     let mut out = Vec::new();
+    let capped = &data[..data.len().min(32 * 1024)];
     let mut run = Vec::new();
-    for &b in data.iter().take(32 * 1024) {
+
+    for &b in capped {
         if (0x20..=0x7E).contains(&b) {
             run.push(b);
         } else {
@@ -199,6 +281,33 @@ pub fn extract_region_strings(data: &[u8], max_items: usize) -> Vec<String> {
             out.push(s);
         }
     }
+
+    let mut wide_run = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < capped.len() && out.len() < max_items {
+        let lo = capped[i];
+        let hi = capped[i + 1];
+        if hi == 0 && (0x20..=0x7E).contains(&lo) {
+            wide_run.push(lo);
+            i += 2;
+        } else {
+            if wide_run.len() >= 6 {
+                let s = String::from_utf8_lossy(&wide_run).into_owned();
+                if is_interesting_string(&s) && !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            wide_run.clear();
+            i += 2;
+        }
+    }
+    if wide_run.len() >= 6 && out.len() < max_items {
+        let s = String::from_utf8_lossy(&wide_run).into_owned();
+        if is_interesting_string(&s) && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+
     out
 }
 
@@ -216,6 +325,7 @@ fn is_interesting_string(s: &str) -> bool {
         || lower.contains("cmd.exe")
         || lower.contains("powershell")
         || lower.contains("\\\\.\\")
+        || lower.contains("\\\\pipe\\\\")
 }
 
 pub fn format_hex_bytes(bytes: &[u8]) -> String {
