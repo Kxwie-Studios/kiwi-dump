@@ -3,7 +3,7 @@ use pe_lens::{analyze_bytes, AnalyzeOptions};
 use crate::iat::{append_rebuilt_iat_section, DiscoveredIat};
 use crate::pe_format::{
     align_up_u32, align_up_usize, compute_pe_checksum, write_u32_le, write_u64_le, PeLayout,
-    DIR_SECURITY,
+    DIR_SECURITY, IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
 };
 use crate::{blake3_hex, sha256_hex, PeLensSummary};
 
@@ -61,6 +61,15 @@ pub fn rebuild_pe_from_memory(
     let effective_oep_rva = opts.oep_rva.unwrap_or(rebuilt_layout.entry_point_rva);
     if let Some(oep) = opts.oep_rva {
         write_u32_le(&mut out, rebuilt_layout.optional_offset + 16, oep);
+        if let Some(sec) = rebuilt_layout.section_for_rva(oep) {
+            if !sec.is_executable() {
+                let chars = sec.characteristics
+                    | IMAGE_SCN_CNT_CODE
+                    | IMAGE_SCN_MEM_EXECUTE
+                    | IMAGE_SCN_MEM_READ;
+                write_u32_le(&mut out, sec.header_offset + 36, chars);
+            }
+        }
         notes.push(format!("Updated AddressOfEntryPoint to 0x{oep:08x}"));
     }
 

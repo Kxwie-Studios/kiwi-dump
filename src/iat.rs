@@ -205,6 +205,15 @@ pub fn scan_iat_thunks(
     layout: &PeLayout,
     exports: &ExportIndex,
 ) -> DiscoveredIat {
+    scan_iat_thunks_with_oep(mapped_image, layout, exports, None)
+}
+
+pub fn scan_iat_thunks_with_oep(
+    mapped_image: &[u8],
+    layout: &PeLayout,
+    exports: &ExportIndex,
+    oep_rva: Option<u32>,
+) -> DiscoveredIat {
     if !layout.is_pe64 || exports.is_empty() {
         return DiscoveredIat::default();
     }
@@ -215,7 +224,13 @@ pub fn scan_iat_thunks(
     let mut scan_ranges: Vec<(usize, usize)> = layout
         .sections
         .iter()
-        .filter(|s| s.is_executable())
+        .filter(|s| {
+            let contains_oep = oep_rva.is_some_and(|oep| {
+                let span = s.virtual_size.max(s.raw_size).max(0x1000);
+                oep >= s.virtual_address && oep < s.virtual_address.saturating_add(span)
+            });
+            s.is_executable() || contains_oep
+        })
         .map(|s| {
             let start = s.virtual_address as usize;
             let end = start

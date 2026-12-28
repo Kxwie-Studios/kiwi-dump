@@ -64,7 +64,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
         STARTUPINFOW,
     };
 
-    use crate::iat::scan_iat_thunks;
+    use crate::iat::scan_iat_thunks_with_oep;
     use crate::pe_format::{read_u64_le, PeLayout};
     use crate::rebuilder::rebuild_pe_from_memory;
     use crate::scanner::build_live_export_index;
@@ -444,7 +444,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
             child.process,
         )?;
         let exports = build_live_export_index(&reader, &modules, image_base);
-        scan_iat_thunks(&mapped_dump, &dump_layout, &exports)
+        scan_iat_thunks_with_oep(&mapped_dump, &dump_layout, &exports, Some(final_oep))
     } else {
         DiscoveredIat::default()
     };
