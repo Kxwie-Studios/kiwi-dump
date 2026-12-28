@@ -1,6 +1,3 @@
-//! Live process enumeration, module discovery, virtual memory mapping, and page-wise
-//! memory reading via Win32 APIs (with safe stubs on non-Windows hosts).
-
 use crate::{LoadedModule, MemoryRegion};
 
 pub trait ProcessMemoryReader {
@@ -87,7 +84,6 @@ mod imp {
             raw_handle: HANDLE,
         ) -> Result<Self, String> {
             check_process_allowed(pid, &name)?;
-            // Duplicate or query arch directly; caller owns handle so we open our own read handle
             let _ = raw_handle;
             let handle = unsafe {
                 OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid)
@@ -183,7 +179,7 @@ mod imp {
             }
         }
 
-        out.sort_by_key(|p| p.pid);
+        out.sort_by(|a, b| a.protected.cmp(&b.protected).then(a.pid.cmp(&b.pid)));
         Ok(out)
     }
 
@@ -229,7 +225,6 @@ mod imp {
             return out;
         }
 
-        // Fast path: single ReadProcessMemory call
         let mut read = 0usize;
         if unsafe {
             ReadProcessMemory(
@@ -246,7 +241,6 @@ mod imp {
             return out;
         }
 
-        // Fallback: page-by-page copy so guard/unmapped interior holes zero-fill cleanly
         let page_size = 0x1000usize;
         let mut offset = 0usize;
         while offset < capped {

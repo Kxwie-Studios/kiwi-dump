@@ -1,6 +1,3 @@
-//! Scylla-style export resolver, x64 RIP-relative IAT thunk scanner, and `.kiwiiat`
-//! PE32+ import-table synthesizer.
-
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -104,12 +101,9 @@ impl ExportIndex {
             }
             self.by_dll_ord.entry((dll_key, exp.ordinal)).or_insert(va);
 
-            // Prefer canonical user-facing DLL names (e.g. KERNEL32.dll) over api-ms-* sets.
             let should_insert = match self.by_va.get(&va) {
                 None => true,
-                Some(existing) => {
-                    is_api_set(&existing.dll_name) && !is_api_set(&exp.dll_name)
-                }
+                Some(existing) => is_api_set(&existing.dll_name) && !is_api_set(&exp.dll_name),
             };
             if should_insert {
                 self.by_va.insert(
@@ -127,8 +121,6 @@ impl ExportIndex {
         added
     }
 
-    /// Resolves forwarded exports (e.g., `KERNEL32!HeapAlloc -> NTDLL.RtlAllocateHeap`)
-    /// so thunks pointing to target implementation addresses still map cleanly.
     pub fn finalize_forwarders(&mut self) {
         let pending = std::mem::take(&mut self.pending_forwarders);
         for (src_dll, src_name, src_ord, fwd) in pending {
@@ -208,9 +200,6 @@ pub struct DiscoveredIat {
     pub code_xrefs_found: usize,
 }
 
-/// Scans executable sections of a memory-aligned PE32+ image for x86_64 RIP-relative
-/// indirect IAT references (`call [rip+d]`, `jmp [rip+d]`, `mov r64, [rip+d]`), then sweeps
-/// contiguous 8-byte thunk runs around each hit to recover the full import table.
 pub fn scan_iat_thunks(
     mapped_image: &[u8],
     layout: &PeLayout,
@@ -223,23 +212,32 @@ pub fn scan_iat_thunks(
     let mut seed_slots: Vec<u32> = Vec::new();
     let mut code_xrefs_found = 0usize;
 
-    for sec in &layout.sections {
-        if !sec.is_executable() {
-            continue;
-        }
-        let start = sec.virtual_address as usize;
-        let span = sec.virtual_size.max(sec.raw_size) as usize;
-        let end = start.saturating_add(span).min(mapped_image.len());
+    let mut scan_ranges: Vec<(usize, usize)> = layout
+        .sections
+        .iter()
+        .filter(|s| s.is_executable())
+        .map(|s| {
+            let start = s.virtual_address as usize;
+            let end = start
+                .saturating_add(s.virtual_size.max(s.raw_size) as usize)
+                .min(mapped_image.len());
+            (start, end)
+        })
+        .collect();
+
+    if scan_ranges.is_empty() && mapped_image.len() > 0x1000 {
+        scan_ranges.push((0x1000, mapped_image.len()));
+    }
+
+    for (start, end) in scan_ranges {
         if end <= start + 6 {
             continue;
         }
-
         let mut i = start;
         while i + 6 <= end {
             let b0 = mapped_image[i];
             let b1 = mapped_image[i + 1];
 
-            // FF 15 disp32 (call [rip+disp32]) or FF 25 disp32 (jmp [rip+disp32])
             if b0 == 0xFF && (b1 == 0x15 || b1 == 0x25) {
                 let disp = read_u32_le(mapped_image, i + 2).unwrap_or(0) as i32;
                 let next_rip = (i + 6) as i64;
@@ -250,7 +248,6 @@ pub fn scan_iat_thunks(
                 }
             }
 
-            // REX.W (48/4C) 8B ModRM(mod=00, rm=101 -> & 0xC7 == 0x05) disp32
             if i + 7 <= end
                 && (b0 == 0x48 || b0 == 0x4C)
                 && b1 == 0x8B
@@ -269,7 +266,6 @@ pub fn scan_iat_thunks(
         }
     }
 
-    // Also seed from existing DIR_IAT if present (handles already-valid or partial tables).
     let existing_iat = layout.data_dirs[DIR_IAT];
     if existing_iat.rva != 0 && existing_iat.size >= 8 {
         let mut cursor = existing_iat.rva;
@@ -285,16 +281,24 @@ pub fn scan_iat_thunks(
     }
 
     if seed_slots.is_empty() {
+        let mut rva = 0x1000usize;
+        while rva + 8 <= mapped_image.len() {
+            if check_thunk_slot(mapped_image, rva as i64, exports).is_some() {
+                seed_slots.push(rva as u32);
+            }
+            rva += 8;
+        }
+    }
+
+    if seed_slots.is_empty() {
         return DiscoveredIat::default();
     }
 
-    // Sweep backward and forward from every seed slot across contiguous resolved IAT runs.
     let mut resolved_slots: BTreeMap<u32, ResolvedExport> = BTreeMap::new();
     for seed in seed_slots {
         if let Some(exp) = resolve_slot(mapped_image, seed, exports) {
             resolved_slots.insert(seed, exp);
         }
-        // Sweep backward
         let mut cur = seed;
         let mut null_gap = 0u32;
         while cur >= 8 {
@@ -311,7 +315,6 @@ pub fn scan_iat_thunks(
                 break;
             }
         }
-        // Sweep forward
         let mut cur = seed;
         let mut null_gap = 0u32;
         while (cur as usize).saturating_add(16) <= mapped_image.len() {
@@ -334,7 +337,6 @@ pub fn scan_iat_thunks(
         return DiscoveredIat::default();
     }
 
-    // Partition sorted slots into contiguous per-DLL FirstThunk descriptor runs.
     let mut groups: Vec<ReconstructedDll> = Vec::new();
     let mut min_rva = u32::MAX;
     let mut max_end_rva = 0u32;
@@ -408,9 +410,6 @@ pub struct RebuiltIatSummary {
     pub thunk_count: usize,
 }
 
-/// Appends a spec-valid `.kiwiiat` section containing `IMAGE_IMPORT_DESCRIPTOR`s,
-/// 64-bit OriginalFirstThunk (ILT) arrays, DLL name strings, and 2-byte-aligned
-/// `IMAGE_IMPORT_BY_NAME` records, then updates PE headers and recalculates CheckSum.
 pub fn append_rebuilt_iat_section(
     pe_bytes: &mut Vec<u8>,
     discovered: &DiscoveredIat,
@@ -451,10 +450,6 @@ pub fn append_rebuilt_iat_section(
     let sec_raw_off = align_up_usize(pe_bytes.len(), layout.file_alignment as usize);
     pe_bytes.resize(sec_raw_off, 0);
 
-    // Layout inside `.kiwiiat`:
-    //   [0 .. desc_bytes)   -> (groups.len() + 1) IMAGE_IMPORT_DESCRIPTORs (20 bytes each)
-    //   [ilt_offset .. )    -> 8-byte aligned ILT arrays (one per group, null-terminated)
-    //   [str_offset .. )    -> DLL names + 2-byte aligned IMAGE_IMPORT_BY_NAME entries
     let desc_count = discovered.groups.len() + 1;
     let desc_bytes = desc_count * 20;
     let ilt_start = align_up_usize(desc_bytes, 8);
@@ -467,16 +462,13 @@ pub fn append_rebuilt_iat_section(
     for (g_idx, group) in discovered.groups.iter().enumerate() {
         let ilt_rva = sec_va.saturating_add(ilt_cursor as u32);
 
-        // Emit DLL name string
         let dll_name_off = payload.len();
         payload.extend_from_slice(group.dll_name.as_bytes());
         payload.push(0);
         let dll_name_rva = sec_va.saturating_add(dll_name_off as u32);
 
-        // Emit ILT entries and IMAGE_IMPORT_BY_NAME structs
         for thunk in &group.thunks {
             let ilt_entry: u64 = if let Some(ref sym) = thunk.name {
-                // 2-byte align IMAGE_IMPORT_BY_NAME
                 if payload.len() % 2 != 0 {
                     payload.push(0);
                 }
@@ -491,16 +483,14 @@ pub fn append_rebuilt_iat_section(
             payload[ilt_cursor..ilt_cursor + 8].copy_from_slice(&ilt_entry.to_le_bytes());
             ilt_cursor += 8;
         }
-        // Null terminator for this group's ILT
         ilt_cursor += 8;
 
-        // Write 20-byte IMAGE_IMPORT_DESCRIPTOR
         let d_off = g_idx * 20;
-        write_u32_le(&mut payload, d_off, ilt_rva); // OriginalFirstThunk
-        write_u32_le(&mut payload, d_off + 4, 0); // TimeDateStamp
-        write_u32_le(&mut payload, d_off + 8, 0); // ForwarderChain
-        write_u32_le(&mut payload, d_off + 12, dll_name_rva); // Name
-        write_u32_le(&mut payload, d_off + 16, group.first_thunk_rva); // FirstThunk
+        write_u32_le(&mut payload, d_off, ilt_rva);
+        write_u32_le(&mut payload, d_off + 4, 0);
+        write_u32_le(&mut payload, d_off + 8, 0);
+        write_u32_le(&mut payload, d_off + 12, dll_name_rva);
+        write_u32_le(&mut payload, d_off + 16, group.first_thunk_rva);
     }
 
     let sec_vsize = payload.len() as u32;
@@ -508,7 +498,6 @@ pub fn append_rebuilt_iat_section(
     payload.resize(sec_raw_size, 0);
     pe_bytes.extend_from_slice(&payload);
 
-    // Write new `.kiwiiat` section header
     let sec_name = b".kiwiiat";
     pe_bytes[new_sec_header_off..new_sec_header_off + 8].copy_from_slice(sec_name);
     write_u32_le(pe_bytes, new_sec_header_off + 8, sec_vsize);
@@ -525,7 +514,6 @@ pub fn append_rebuilt_iat_section(
         IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
     );
 
-    // Update COFF NumberOfSections & OptionalHeader SizeOfImage
     write_u16_le(pe_bytes, layout.coff_offset + 2, layout.num_sections + 1);
     let new_size_of_image = align_up_u32(
         sec_va.saturating_add(sec_vsize.max(1)),
@@ -533,7 +521,6 @@ pub fn append_rebuilt_iat_section(
     );
     write_u32_le(pe_bytes, layout.optional_offset + 56, new_size_of_image);
 
-    // Update DIR_IMPORT, DIR_IAT, and clear DIR_BOUND_IMPORT
     if layout.num_data_dirs as usize > DIR_IMPORT {
         let off = layout.data_dirs_offset + DIR_IMPORT * 8;
         write_u32_le(pe_bytes, off, sec_va);
@@ -550,7 +537,6 @@ pub fn append_rebuilt_iat_section(
         write_u32_le(pe_bytes, off + 4, discovered.iat_size);
     }
 
-    // Recalculate OptionalHeader CheckSum
     let checksum = compute_pe_checksum(pe_bytes, layout.checksum_offset);
     write_u32_le(pe_bytes, layout.checksum_offset, checksum);
 

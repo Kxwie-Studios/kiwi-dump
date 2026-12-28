@@ -1,6 +1,3 @@
-//! Live process forensic scanner: detects unbacked RWX/shellcode implants, PE headers in
-//! private memory, relocation-normalized disk-vs-memory `.text` inline hooks, and IAT detours.
-
 use std::collections::HashMap;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,8 +10,8 @@ use crate::pe_format::{
 use crate::rebuilder::{rebuild_pe_from_memory, RebuildOptions, RebuildOutput};
 use crate::win_mem::{LiveProcess, ProcessMemoryReader};
 use crate::{
-    format_hex_bytes, shannon_entropy, Anomaly, HookDiff, IatHookFinding, LoadedModule,
-    ScanReport, ScanSummary,
+    disassemble_compact, extract_region_strings, format_hex_bytes, shannon_entropy, Anomaly,
+    HookDiff, IatHookFinding, LoadedModule, ScanReport, ScanSummary,
 };
 
 pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
@@ -34,12 +31,7 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
             let mut pairs: Vec<(u32, String)> = exps
                 .into_iter()
                 .filter(|e| e.forwarder.is_none())
-                .map(|e| {
-                    (
-                        e.rva,
-                        e.name.unwrap_or_else(|| format!("#{}", e.ordinal)),
-                    )
-                })
+                .map(|e| (e.rva, e.name.unwrap_or_else(|| format!("#{}", e.ordinal))))
                 .collect();
             pairs.sort_by_key(|(rva, _)| *rva);
             module_export_rvas.insert(m.name.to_ascii_lowercase(), pairs);
@@ -51,7 +43,6 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
     let mut hook_diffs = Vec::new();
     let mut iat_hooks = Vec::new();
 
-    // 1. Scan virtual memory regions for unbacked executable memory / PE implants / RWX pages.
     let mut executable_regions = 0usize;
     let mut unbacked_exec_regions = 0usize;
     let mut rwx_regions = 0usize;
@@ -72,6 +63,18 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
             let ent = shannon_entropy(&sample);
             let has_mz_pe = detect_pe_header(&sample);
             let has_nonzero = sample.iter().any(|&b| b != 0);
+            let ioc_strings = extract_region_strings(&sample, 8);
+            let disasm_offset = find_code_start_offset(&sample, has_mz_pe);
+            let disasm_preview = if has_nonzero && disasm_offset < sample.len() {
+                disassemble_compact(
+                    &sample[disasm_offset..sample.len().min(disasm_offset + 64)],
+                    reg.base.saturating_add(disasm_offset as u64),
+                    true,
+                    6,
+                )
+            } else {
+                Vec::new()
+            };
 
             if has_mz_pe {
                 anomalies.push(Anomaly {
@@ -82,13 +85,33 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                     module: None,
                     entropy: Some(ent),
                     summary: format!(
-                        "Unbacked {} {} region contains an MZ/PE header (possible reflective DLL or unpacked payload)",
-                        reg.mem_type, reg.protect
+                        "Unbacked {} {} region holds an MZ/PE image ({} KB, entropy {:.2})",
+                        reg.mem_type,
+                        reg.protect,
+                        reg.size / 1024,
+                        ent
                     ),
-                    details: format!(
-                        "Base 0x{:016x}, size 0x{:x}, Shannon entropy {:.3}",
-                        reg.base, reg.size, ent
+                    details: format!("Base 0x{:016x}, size 0x{:x}", reg.base, reg.size),
+                    disasm_preview,
+                    ioc_strings,
+                });
+            } else if detect_wiped_pe_code(&sample) && reg.size >= 0x2000 {
+                anomalies.push(Anomaly {
+                    severity: "HIGH".to_string(),
+                    kind: "WIPED_HEADER_PE_OR_SHELLCODE".to_string(),
+                    address: reg.base,
+                    size: reg.size,
+                    module: None,
+                    entropy: Some(ent),
+                    summary: format!(
+                        "Unbacked {} {} region with zeroed header page and x64 code prologues ({} KB)",
+                        reg.mem_type,
+                        reg.protect,
+                        reg.size / 1024
                     ),
+                    details: format!("Base 0x{:016x}, entropy {:.3}", reg.base, ent),
+                    disasm_preview,
+                    ioc_strings,
                 });
             } else if reg.writable && has_nonzero {
                 anomalies.push(Anomaly {
@@ -99,13 +122,18 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                     module: None,
                     entropy: Some(ent),
                     summary: format!(
-                        "Unbacked {} {} executable memory ({} bytes, entropy {:.2})",
-                        reg.mem_type, reg.protect, reg.size, ent
+                        "Unbacked {} {} executable allocation ({} KB, entropy {:.2})",
+                        reg.mem_type,
+                        reg.protect,
+                        (reg.size / 1024).max(1),
+                        ent
                     ),
                     details: format!(
-                        "First 16 bytes: {}",
+                        "Head: {}",
                         format_hex_bytes(&sample[..sample.len().min(16)])
                     ),
+                    disasm_preview,
+                    ioc_strings,
                 });
             } else if has_nonzero {
                 anomalies.push(Anomaly {
@@ -116,13 +144,14 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                     module: None,
                     entropy: Some(ent),
                     summary: format!(
-                        "Unbacked {} {} executable allocation ({} bytes)",
-                        reg.mem_type, reg.protect, reg.size
+                        "Unbacked {} {} executable region ({} KB)",
+                        reg.mem_type,
+                        reg.protect,
+                        (reg.size / 1024).max(1)
                     ),
-                    details: format!(
-                        "Base 0x{:016x}, entropy {:.3}",
-                        reg.base, ent
-                    ),
+                    details: format!("Base 0x{:016x}, entropy {:.3}", reg.base, ent),
+                    disasm_preview,
+                    ioc_strings,
                 });
             }
         } else if reg.executable && reg.writable && reg.mem_type == "IMAGE" {
@@ -139,17 +168,16 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                     reg.protect
                 ),
                 details: format!("Base 0x{:016x}, size 0x{:x}", reg.base, reg.size),
+                disasm_preview: Vec::new(),
+                ioc_strings: Vec::new(),
             });
         }
     }
 
-    // 2. Relocation-normalized disk-vs-memory `.text` inline hook & hollowing check
-    //    (inspect main image + key system/user DLLs up to 24 modules for crisp latency).
     for (idx, m) in modules.iter().enumerate() {
         if m.path.is_empty() || m.size == 0 || m.size > 32 * 1024 * 1024 {
             continue;
         }
-        // Always inspect the main executable plus core Win32 DLLs often targeted by hooks.
         let lower = m.name.to_ascii_lowercase();
         let priority_dll = idx == 0
             || lower == "ntdll.dll"
@@ -200,7 +228,9 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                     total_patched_bytes,
                     module_diffs.len()
                 ),
-                details: format!("On-disk path: {}", m.path),
+                details: format!("Disk image: {}", m.path),
+                disasm_preview: module_diffs[0].live_disasm.clone(),
+                ioc_strings: Vec::new(),
             });
         } else if !module_diffs.is_empty() {
             anomalies.push(Anomaly {
@@ -217,18 +247,19 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                     total_patched_bytes
                 ),
                 details: format!(
-                    "First diff at RVA 0x{:08x} ({})",
+                    "RVA 0x{:08x} ({})",
                     module_diffs[0].rva,
                     module_diffs[0]
                         .export_hint
                         .as_deref()
                         .unwrap_or(&module_diffs[0].section)
                 ),
+                disasm_preview: module_diffs[0].live_disasm.clone(),
+                ioc_strings: Vec::new(),
             });
         }
         hook_diffs.extend(module_diffs);
 
-        // 3. Verify main image live IAT entries point inside valid loaded modules.
         if idx == 0 && disk_layout.is_pe64 {
             let found_iat_hooks =
                 check_live_iat_integrity(m, &disk_layout, &disk_mapped, &live_bytes, &export_index);
@@ -245,6 +276,8 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                         h.thunk_rva, h.expected_dll, h.expected_api, h.actual_owner, h.actual_va
                     ),
                     details: "Live IAT pointer resolves outside any mapped image module".to_string(),
+                    disasm_preview: Vec::new(),
+                    ioc_strings: Vec::new(),
                 });
             }
             iat_hooks.extend(found_iat_hooks);
@@ -297,9 +330,6 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
     })
 }
 
-/// Dumps a PE32+ image (or unbacked PE region) from a live process, builds a live ExportIndex
-/// across all loaded DLLs, scans RIP-relative IAT thunks, unmaps the PE to disk, appends
-/// `.kiwiiat`, recalculates CheckSum, and verifies with `pe-lens`.
 pub fn dump_process_image(
     pid: u32,
     base_override: Option<u64>,
@@ -318,7 +348,6 @@ pub fn dump_process_image(
             .ok_or_else(|| format!("Could not determine primary image base for PID {pid}"))?,
     };
 
-    // Determine dump size from PE OptionalHeader.SizeOfImage or module/region size
     let hdr_bytes = proc.read_bytes(target_base, 0x2000);
     let hdr_layout = PeLayout::parse(&hdr_bytes)?;
     let fallback_size = modules
@@ -398,6 +427,42 @@ fn detect_pe_header(sample: &[u8]) -> bool {
     read_u32_le(sample, off) == Ok(IMAGE_NT_SIGNATURE)
 }
 
+fn detect_wiped_pe_code(sample: &[u8]) -> bool {
+    if sample.len() < 0x1040 {
+        return false;
+    }
+    let head_zero = sample[..0x200].iter().all(|&b| b == 0);
+    if !head_zero {
+        return false;
+    }
+    let text = &sample[0x1000..sample.len().min(0x2000)];
+    let mut prologues = 0usize;
+    for w in text.windows(4) {
+        if (w[0] == 0x48 && w[1] == 0x83 && w[2] == 0xEC)
+            || (w[0] == 0x48 && w[1] == 0x89 && w[2] == 0x5C && w[3] == 0x24)
+            || (w[0] == 0x40 && w[1] == 0x53 && w[2] == 0x48 && w[3] == 0x83)
+        {
+            prologues += 1;
+        }
+    }
+    prologues >= 2
+}
+
+fn find_code_start_offset(sample: &[u8], has_mz_pe: bool) -> usize {
+    if has_mz_pe {
+        if let Ok(layout) = PeLayout::parse(sample) {
+            let ep = layout.entry_point_rva as usize;
+            if ep < sample.len() {
+                return ep;
+            }
+        }
+    }
+    if sample.len() > 0x1000 && sample[..0x100].iter().all(|&b| b == 0) {
+        return 0x1000;
+    }
+    sample.iter().position(|&b| b != 0).unwrap_or(0)
+}
+
 fn diff_executable_sections(
     module: &LoadedModule,
     layout: &PeLayout,
@@ -413,12 +478,7 @@ fn diff_executable_sections(
         if !sec.is_executable() {
             continue;
         }
-        // Skip Windows 11 loader-patched dynamic function override / retpoline sections
-        // (`fothk`, `.retplne`, `.impcall`) which the OS loader patches for CPU ISA dispatch.
-        if matches!(
-            sec.name.as_str(),
-            "fothk" | ".retplne" | ".impcall" | ".fothk"
-        ) {
+        if matches!(sec.name.as_str(), "fothk" | ".retplne" | ".impcall" | ".fothk") {
             continue;
         }
         let start = sec.virtual_address as usize;
@@ -437,7 +497,6 @@ fn diff_executable_sections(
             if disk_mapped[i] != live_bytes[i] && !iat_mask.contains(&rva) {
                 let run_start = i;
                 let mut run_end = i + 1;
-                // Merge adjacent differing bytes within a 4-byte window (e.g., 5-byte E9/14-byte FF 25 jmp hooks)
                 while run_end < end && run_end - run_start < 32 {
                     let cur_rva = run_end as u32;
                     if disk_mapped[run_end] != live_bytes[run_end] && !iat_mask.contains(&cur_rva) {
@@ -453,15 +512,24 @@ fn diff_executable_sections(
                 }
 
                 let len = run_end - run_start;
+                let va = module.base.saturating_add(u64::from(rva));
+                let disasm_end = run_start.saturating_add(len.max(16)).min(end);
+                let disk_disasm =
+                    disassemble_compact(&disk_mapped[run_start..disasm_end], va, layout.is_pe64, 4);
+                let live_disasm =
+                    disassemble_compact(&live_bytes[run_start..disasm_end], va, layout.is_pe64, 4);
+
                 let export_hint = export_rvas.and_then(|pairs| find_nearest_export(pairs, rva));
                 diffs.push(HookDiff {
                     module: module.name.clone(),
                     section: sec.name.clone(),
                     rva,
-                    va: module.base.saturating_add(u64::from(rva)),
+                    va,
                     length: len,
                     disk_hex: format_hex_bytes(&disk_mapped[run_start..run_end]),
                     live_hex: format_hex_bytes(&live_bytes[run_start..run_end]),
+                    disk_disasm,
+                    live_disasm,
                     export_hint,
                 });
                 i = run_end;

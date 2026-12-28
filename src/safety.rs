@@ -1,6 +1,3 @@
-//! Defensive scope enforcement: refuses inspection or memory dumping of Windows
-//! credential authorities, kernel pseudo-processes, and critical session managers.
-
 const BLOCKED_PROCESS_NAMES: &[&str] = &[
     "lsass.exe",
     "lsaiso.exe",
@@ -33,7 +30,7 @@ pub fn check_process_allowed(pid: u32, process_name: &str) -> Result<(), String>
 
     if BLOCKED_PROCESS_NAMES.contains(&basename) {
         return Err(format!(
-            "Refused target '{process_name}' (PID {pid}): protected Windows credential or OS subsystem process. kiwi-dump is restricted to defensive PE forensics and unpacking."
+            "Refused target '{process_name}' (PID {pid}): protected Windows credential or OS subsystem process."
         ));
     }
     Ok(())

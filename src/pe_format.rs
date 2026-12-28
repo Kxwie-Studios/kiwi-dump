@@ -1,5 +1,3 @@
-//! Pure-Rust PE32+ header, section, export, relocation, and checksum helpers.
-
 use std::collections::HashSet;
 
 pub const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D;
@@ -318,8 +316,6 @@ pub fn parse_exports(
     out
 }
 
-/// Maps an on-disk PE image to its virtual layout and applies base relocations to `live_base`
-/// so byte-for-byte `.text` comparisons against live process memory ignore ASLR shifts.
 pub fn map_disk_image_and_relocate(
     disk_bytes: &[u8],
     layout: &PeLayout,
@@ -365,13 +361,11 @@ pub fn map_disk_image_and_relocate(
                     let target = page_rva.saturating_add(off) as usize;
                     match kind {
                         10 if target + 8 <= mapped.len() => {
-                            // IMAGE_REL_BASED_DIR64
                             let cur = read_u64_le(&mapped, target).unwrap_or(0);
                             let patched = cur.wrapping_add(delta);
                             mapped[target..target + 8].copy_from_slice(&patched.to_le_bytes());
                         }
                         3 if target + 4 <= mapped.len() => {
-                            // IMAGE_REL_BASED_HIGHLOW
                             let cur = read_u32_le(&mapped, target).unwrap_or(0);
                             let patched = cur.wrapping_add(delta as u32);
                             mapped[target..target + 4].copy_from_slice(&patched.to_le_bytes());
@@ -387,8 +381,6 @@ pub fn map_disk_image_and_relocate(
     mapped
 }
 
-/// Collects all byte RVAs belonging to import thunks / IAT so disk-vs-memory code diffs do not
-/// flag loader-resolved IAT pointers inside merged or `.rdata`/`.text` sections.
 pub fn collect_iat_byte_mask(mapped: &[u8], layout: &PeLayout) -> HashSet<u32> {
     let mut mask = HashSet::new();
     let ptr_size = if layout.is_pe64 { 8u32 } else { 4u32 };
@@ -437,7 +429,6 @@ pub fn collect_iat_byte_mask(mapped: &[u8], layout: &PeLayout) -> HashSet<u32> {
     mask
 }
 
-/// Standard Windows PE OptionalHeader CheckSum (`MapFileAndCheckSum` algorithm).
 pub fn compute_pe_checksum(data: &[u8], checksum_field_offset: usize) -> u32 {
     let mut sum: u64 = 0;
     let mut idx = 0usize;

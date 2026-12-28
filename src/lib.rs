@@ -49,6 +49,8 @@ pub struct HookDiff {
     pub length: usize,
     pub disk_hex: String,
     pub live_hex: String,
+    pub disk_disasm: Vec<String>,
+    pub live_disasm: Vec<String>,
     pub export_hint: Option<String>,
 }
 
@@ -72,6 +74,8 @@ pub struct Anomaly {
     pub entropy: Option<f64>,
     pub summary: String,
     pub details: String,
+    pub disasm_preview: Vec<String>,
+    pub ioc_strings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +134,88 @@ pub struct DumpSummary {
     pub iat_groups: Vec<iat::ReconstructedDll>,
     pub pe_lens: Option<PeLensSummary>,
     pub notes: Vec<String>,
+    pub trigger_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisasmLine {
+    pub va: String,
+    pub bytes: String,
+    pub text: String,
+    pub note: Option<String>,
+}
+
+pub fn disassemble_slice(bytes: &[u8], base_va: u64, is_64: bool, max_insns: usize) -> Vec<DisasmLine> {
+    pe_lens::disasm::disassemble_entry(bytes, 0, base_va, is_64, max_insns)
+        .into_iter()
+        .map(|insn| {
+            let text = if insn.operands.is_empty() {
+                insn.mnemonic
+            } else {
+                format!("{} {}", insn.mnemonic, insn.operands)
+            };
+            DisasmLine {
+                va: format!("0x{:016x}", insn.va),
+                bytes: insn.bytes_hex,
+                text,
+                note: insn.note,
+            }
+        })
+        .collect()
+}
+
+pub fn disassemble_compact(bytes: &[u8], base_va: u64, is_64: bool, max_insns: usize) -> Vec<String> {
+    disassemble_slice(bytes, base_va, is_64, max_insns)
+        .into_iter()
+        .map(|l| match l.note {
+            Some(n) => format!("{}  ({})", l.text, n),
+            None => l.text,
+        })
+        .collect()
+}
+
+pub fn extract_region_strings(data: &[u8], max_items: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut run = Vec::new();
+    for &b in data.iter().take(32 * 1024) {
+        if (0x20..=0x7E).contains(&b) {
+            run.push(b);
+        } else {
+            if run.len() >= 6 {
+                let s = String::from_utf8_lossy(&run).into_owned();
+                if is_interesting_string(&s) && !out.contains(&s) {
+                    out.push(s);
+                    if out.len() >= max_items {
+                        return out;
+                    }
+                }
+            }
+            run.clear();
+        }
+    }
+    if run.len() >= 6 && out.len() < max_items {
+        let s = String::from_utf8_lossy(&run).into_owned();
+        if is_interesting_string(&s) && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn is_interesting_string(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains(".dll")
+        || lower.contains(".exe")
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("kernel32")
+        || lower.contains("ntdll")
+        || lower.contains("virtual")
+        || lower.contains("loadlibrary")
+        || lower.contains("getprocaddress")
+        || lower.contains("cmd.exe")
+        || lower.contains("powershell")
+        || lower.contains("\\\\.\\")
 }
 
 pub fn format_hex_bytes(bytes: &[u8]) -> String {

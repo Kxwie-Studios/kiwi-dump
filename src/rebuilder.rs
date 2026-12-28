@@ -1,5 +1,3 @@
-//! Memory-aligned PE32+ unmapper, OEP patcher, IAT rebuilder, and `pe-lens` verifier.
-
 use pe_lens::{analyze_bytes, AnalyzeOptions};
 
 use crate::iat::{append_rebuilt_iat_section, DiscoveredIat};
@@ -45,9 +43,6 @@ pub struct RebuildOutput {
     pub notes: Vec<String>,
 }
 
-/// Converts a memory-aligned PE32+ dump into a valid on-disk PE32+ file, optionally updates
-/// the OEP, appends a reconstructed `.kiwiiat` section, recalculates OptionalHeader CheckSum,
-/// and validates the resulting artifact through `pe-lens`.
 pub fn rebuild_pe_from_memory(
     mapped_dump: &[u8],
     discovered_iat: Option<&DiscoveredIat>,
@@ -158,8 +153,6 @@ pub fn rebuild_pe_from_memory(
     })
 }
 
-/// Raw-align unmapping: keeps the memory image layout intact and rewrites each section's
-/// `PointerToRawData = VirtualAddress` and `SizeOfRawData = VirtualSize` so RVAs equal file offsets.
 fn unmap_raw_align(mapped: &[u8], layout: &PeLayout, notes: &mut Vec<String>) -> Vec<u8> {
     let mut out = mapped.to_vec();
     let max_needed = layout
@@ -196,8 +189,6 @@ fn unmap_raw_align(mapped: &[u8], layout: &PeLayout, notes: &mut Vec<String>) ->
     out
 }
 
-/// Compact unmapping: packs section slices tightly at `FileAlignment` boundaries while
-/// trimming trailing zero slack from each section.
 fn unmap_compact(mapped: &[u8], layout: &PeLayout, notes: &mut Vec<String>) -> Vec<u8> {
     let file_align = (layout.file_alignment as usize).max(0x200);
     let hdr_size = align_up_usize(
@@ -219,7 +210,6 @@ fn unmap_compact(mapped: &[u8], layout: &PeLayout, notes: &mut Vec<String>) -> V
             &[]
         };
 
-        // Trim trailing zero padding but keep non-zero bytes plus file-alignment rounding.
         let non_zero_len = slice
             .iter()
             .rposition(|&b| b != 0)

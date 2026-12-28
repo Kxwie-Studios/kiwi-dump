@@ -1,11 +1,9 @@
-//! Local loopback HTTP workstation server (`127.0.0.1`) with strict `Host` allowlist,
-//! per-session CSRF token, process scanner, live hex memory browser, and PE dump/rebuild download.
-
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 #[cfg(windows)]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,12 +13,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::rebuilder::RebuildOptions;
 use crate::scanner::{dump_process_image, scan_process};
+use crate::tracer::{trace_and_unpack, TraceMode, TraceOptions};
 use crate::win_mem::{list_processes, LiveProcess, ProcessMemoryReader};
-use crate::{DumpSummary, ScanReport};
+use crate::{disassemble_slice, DumpSummary, ScanReport};
 
 const UI_TEMPLATE: &str = include_str!("ui_template.html");
 const MAX_HEADER_LINES: usize = 64;
 const MAX_HEADER_LINE_BYTES: usize = 8192;
+const MAX_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 struct ServerCache {
@@ -242,10 +242,23 @@ fn handle_connection(
         return;
     }
 
+    let content_len = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_len > MAX_BODY_BYTES {
+        write_json_error(&mut stream, 413, "Request body too large");
+        return;
+    }
+    let mut body_buf = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body_buf).is_err() {
+        write_json_error(&mut stream, 400, "Truncated request body");
+        return;
+    }
+
     let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
     let params = parse_query(query_str);
 
-    // Require CSRF token on all mutating POST requests.
     if method == "POST" {
         let provided = headers
             .get("x-kiwi-dump-token")
@@ -344,6 +357,75 @@ fn handle_connection(
                         iat_groups: iat.groups,
                         pe_lens: rebuilt.pe_lens,
                         notes: rebuilt.notes,
+                        trigger_reason: None,
+                    };
+                    let body = serde_json::to_vec(&summary).unwrap_or_else(|_| b"{}".to_vec());
+                    write_response(&mut stream, 200, "OK", "application/json", &body);
+                }
+                Err(err) => write_json_error(&mut stream, 400, &err),
+            }
+        }
+        ("POST", "/api/trace") => {
+            #[derive(serde::Deserialize)]
+            struct TraceReq {
+                path: String,
+                mode: Option<String>,
+                oep: Option<String>,
+                compact: Option<bool>,
+            }
+            let Ok(req) = serde_json::from_slice::<TraceReq>(&body_buf) else {
+                write_json_error(&mut stream, 400, "Invalid JSON trace payload");
+                return;
+            };
+            let mode = if let Some(ref oep_s) = req.oep {
+                if let Some(v) = parse_hex_u64(oep_s) {
+                    TraceMode::ExplicitOep(v as u32)
+                } else {
+                    TraceMode::AutoOep
+                }
+            } else if req.mode.as_deref() == Some("ep") {
+                TraceMode::EntryPoint
+            } else {
+                TraceMode::AutoOep
+            };
+
+            let sample_path = PathBuf::from(req.path.trim());
+            let opts = TraceOptions {
+                mode,
+                rebuild_iat: true,
+                timeout_ms: 8000,
+                rebuild: RebuildOptions {
+                    compact: req.compact.unwrap_or(false),
+                    ..RebuildOptions::default()
+                },
+            };
+
+            match trace_and_unpack(&sample_path, &opts) {
+                Ok(out) => {
+                    let stem = sample_path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "sample".to_string());
+                    let filename = format!("{stem}_unpacked.exe");
+                    let size = out.rebuilt.pe_bytes.len();
+                    if let Ok(mut c) = cache.lock() {
+                        c.last_dump_bytes = Some((filename, out.rebuilt.pe_bytes));
+                    }
+                    let summary = DumpSummary {
+                        pid: out.child_pid,
+                        base_address: out.image_base,
+                        oep_rva: out.captured_oep_rva,
+                        raw_size: size,
+                        rebuilt_size: size,
+                        sha256: out.rebuilt.sha256,
+                        blake3: out.rebuilt.blake3,
+                        iat_rebuilt: out.rebuilt.iat_rebuilt,
+                        iat_dlls: out.rebuilt.iat_dlls,
+                        iat_thunks: out.rebuilt.iat_thunks,
+                        iat_groups: out.discovered_iat.groups,
+                        pe_lens: out.rebuilt.pe_lens,
+                        notes: out.rebuilt.notes,
+                        trigger_reason: Some(out.trigger_reason),
                     };
                     let body = serde_json::to_vec(&summary).unwrap_or_else(|_| b"{}".to_vec());
                     write_response(&mut stream, 200, "OK", "application/json", &body);
@@ -388,11 +470,13 @@ fn handle_connection(
             match LiveProcess::open_for_read(pid) {
                 Ok(proc) => {
                     let bytes = proc.read_bytes(addr, len);
+                    let disasm = disassemble_slice(&bytes[..bytes.len().min(192)], addr, true, 32);
                     let resp = serde_json::json!({
                         "pid": pid,
                         "addr": format!("0x{addr:016x}"),
                         "len": bytes.len(),
                         "bytes": bytes,
+                        "disasm": disasm,
                     });
                     let body = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
                     write_response(&mut stream, 200, "OK", "application/json", &body);
@@ -431,6 +515,7 @@ fn write_json_error(stream: &mut TcpStream, status: u16, msg: &str) {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         _ => "Internal Server Error",
     };
     write_response(stream, status, reason, "application/json", body.as_bytes());

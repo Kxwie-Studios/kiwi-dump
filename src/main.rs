@@ -163,7 +163,7 @@ fn cmd_scan(args: &[String]) {
                 );
                 for a in &report.anomalies {
                     println!(
-                        "  [{}] {:<24} 0x{:016x}  {}",
+                        "  [{}] {:<26} 0x{:016x}  {}",
                         a.severity, a.kind, a.address, a.summary
                     );
                 }
@@ -177,6 +177,9 @@ fn cmd_scan(args: &[String]) {
                         d.disk_hex,
                         d.live_hex
                     );
+                    if !d.live_disasm.is_empty() {
+                        println!("       live disasm: {}", d.live_disasm.join(" ; "));
+                    }
                 }
             }
         }
@@ -249,6 +252,7 @@ fn cmd_dump(args: &[String]) {
                 iat_groups: iat.groups,
                 pe_lens: rebuilt.pe_lens,
                 notes: rebuilt.notes,
+                trigger_reason: None,
             };
             if as_json {
                 println!(

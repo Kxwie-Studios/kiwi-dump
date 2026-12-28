@@ -1,9 +1,3 @@
-//! Controlled Win32 Debug API sample launcher and Auto-OEP unpacker tracer.
-//!
-//! Launches a user-supplied PE executable under `DEBUG_ONLY_THIS_PROCESS`, catches either
-//! EntryPoint (`ep`), an explicit OEP RVA (`--oep`), or a `PAGE_GUARD` cross-section OEP
-//! transition (`oep`), dumps live memory, rebuilds `.kiwiiat`, and cleanly terminates the child.
-
 use std::path::Path;
 
 use crate::iat::DiscoveredIat;
@@ -56,7 +50,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{
         CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, HANDLE, STATUS_BREAKPOINT,
-        STATUS_GUARD_PAGE_VIOLATION,
+        STATUS_GUARD_PAGE_VIOLATION, STATUS_SINGLE_STEP,
     };
     use windows::Win32::System::Diagnostics::Debug::{
         ContinueDebugEvent, WaitForDebugEvent, CREATE_PROCESS_DEBUG_EVENT, DEBUG_EVENT,
@@ -71,7 +65,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
     };
 
     use crate::iat::scan_iat_thunks;
-    use crate::pe_format::PeLayout;
+    use crate::pe_format::{read_u64_le, PeLayout};
     use crate::rebuilder::rebuild_pe_from_memory;
     use crate::scanner::build_live_export_index;
     use crate::win_mem::{enumerate_modules, read_memory_resilient, LiveProcess};
@@ -131,14 +125,21 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
     let mut image_base: u64 = 0;
     let mut image_size: u32 = 0;
     let mut ep_rva: u32 = 0;
+    let mut ep_sec_range: (u64, u64) = (0, 0);
+    let mut ep_in_non_first_section = false;
     let mut loaded_dlls = 0usize;
     let mut initial_bp_seen = false;
     let mut bp_addr: Option<u64> = None;
     let mut bp_orig_byte: u8 = 0;
+    let mut vp_bp_addr: Option<u64> = None;
+    let mut vp_orig_byte: u8 = 0;
+    let mut vp_ret_bp: Option<(u64, u8, u64, u64)> = None;
+    let mut rearm_vp_on_step = false;
+    let mut rearm_guard_on_step: Option<(u64, u64)> = None;
     let mut guarded_ranges: Vec<(u64, u64, String)> = Vec::new();
-    let mut ep_section_name: Option<String> = None;
     let mut ep_armed_for_auto_oep = false;
     let mut saved_prot: HashMap<u64, PAGE_PROTECTION_FLAGS> = HashMap::new();
+    let mut step_rearm_budget = 256u32;
 
     let mut captured_oep_rva: Option<u32> = None;
     let mut trigger_reason = String::new();
@@ -158,12 +159,20 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                 if let Ok(layout) = PeLayout::parse(&hdr) {
                     image_size = layout.size_of_image;
                     ep_rva = layout.entry_point_rva;
-                    if let Some(sec) = layout.section_for_rva(ep_rva) {
-                        ep_section_name = Some(sec.name.clone());
+                    let mut ep_sec_name = None;
+                    if let Some((idx, sec)) = layout.sections.iter().enumerate().find(|(_, s)| {
+                        let span = s.virtual_size.max(s.raw_size).max(0x1000);
+                        ep_rva >= s.virtual_address
+                            && ep_rva < s.virtual_address.saturating_add(span)
+                    }) {
+                        ep_sec_name = Some(sec.name.clone());
+                        let s_va = image_base.saturating_add(u64::from(sec.virtual_address));
+                        let s_sz = u64::from(sec.virtual_size.max(sec.raw_size).max(0x1000));
+                        ep_sec_range = (s_va, s_va.saturating_add(s_sz));
+                        ep_in_non_first_section = idx > 0;
                     }
-                    // Record other executable sections for PAGE_GUARD Auto-OEP trapping.
                     for sec in &layout.sections {
-                        if sec.is_executable() && Some(sec.name.as_str()) != ep_section_name.as_deref()
+                        if sec.is_executable() && Some(sec.name.as_str()) != ep_sec_name.as_deref()
                         {
                             let va = image_base.saturating_add(u64::from(sec.virtual_address));
                             let sz = u64::from(sec.virtual_size.max(sec.raw_size).max(0x1000));
@@ -187,9 +196,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                 }
             }
             EXIT_PROCESS_DEBUG_EVENT => {
-                let _ = unsafe {
-                    ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE)
-                };
+                let _ = unsafe { ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE) };
                 break;
             }
             EXCEPTION_DEBUG_EVENT => {
@@ -197,9 +204,9 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                 let code = exc.ExceptionCode;
 
                 if code == STATUS_BREAKPOINT {
+                    let exc_addr = exc.ExceptionAddress as u64;
                     if !initial_bp_seen {
                         initial_bp_seen = true;
-                        // Arm target breakpoint (EP or explicit OEP).
                         let target_rva = match opts.mode {
                             TraceMode::EntryPoint => ep_rva,
                             TraceMode::ExplicitOep(r) => r,
@@ -212,59 +219,117 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                                 bp_orig_byte = orig;
                             }
                         }
-                    } else if let Some(bva) = bp_addr {
-                        let exc_addr = exc.ExceptionAddress as u64;
-                        if exc_addr == bva {
-                            // Restore original byte and rewind RIP by 1
-                            let _ = restore_int3(child.process, bva, bp_orig_byte);
-                            let _ = rewind_rip_one(ev.dwThreadId);
-                            bp_addr = None;
+                    } else if bp_addr == Some(exc_addr) {
+                        let _ = restore_int3(child.process, exc_addr, bp_orig_byte);
+                        let _ = rewind_rip_one(ev.dwThreadId);
+                        bp_addr = None;
 
-                            match opts.mode {
-                                TraceMode::EntryPoint => {
-                                    captured_oep_rva =
-                                        Some(bva.saturating_sub(image_base) as u32);
+                        match opts.mode {
+                            TraceMode::EntryPoint => {
+                                captured_oep_rva = Some(exc_addr.saturating_sub(image_base) as u32);
+                                trigger_reason = format!(
+                                    "EntryPoint INT3 hit at RVA 0x{:08x}",
+                                    captured_oep_rva.unwrap_or(0)
+                                );
+                                break;
+                            }
+                            TraceMode::ExplicitOep(r) => {
+                                captured_oep_rva = Some(r);
+                                trigger_reason = format!("Explicit OEP INT3 hit at RVA 0x{r:08x}");
+                                break;
+                            }
+                            TraceMode::AutoOep => {
+                                if !ep_armed_for_auto_oep
+                                    && (!guarded_ranges.is_empty() || ep_in_non_first_section)
+                                {
+                                    ep_armed_for_auto_oep = true;
+                                    for (va, sz, _) in &guarded_ranges {
+                                        let mut old = PAGE_PROTECTION_FLAGS(0);
+                                        if unsafe {
+                                            VirtualProtectEx(
+                                                child.process,
+                                                *va as *const c_void,
+                                                *sz as usize,
+                                                PAGE_EXECUTE_READ | PAGE_GUARD,
+                                                &mut old,
+                                            )
+                                        }
+                                        .is_ok()
+                                        {
+                                            saved_prot.insert(*va, old);
+                                        }
+                                    }
+                                    if ep_in_non_first_section {
+                                        if let Some(vp_va) =
+                                            find_virtual_protect_va(child.process)
+                                        {
+                                            if let Ok(orig) = set_int3(child.process, vp_va) {
+                                                vp_bp_addr = Some(vp_va);
+                                                vp_orig_byte = orig;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    captured_oep_rva = Some(ep_rva);
                                     trigger_reason = format!(
-                                        "EntryPoint INT3 hit at RVA 0x{:08x}",
-                                        captured_oep_rva.unwrap_or(0)
+                                        "Auto-OEP captured at EntryPoint RVA 0x{ep_rva:08x} (single code section)"
                                     );
                                     break;
                                 }
-                                TraceMode::ExplicitOep(r) => {
-                                    captured_oep_rva = Some(r);
-                                    trigger_reason = format!("Explicit OEP INT3 hit at RVA 0x{r:08x}");
-                                    break;
-                                }
-                                TraceMode::AutoOep => {
-                                    if !ep_armed_for_auto_oep && !guarded_ranges.is_empty() {
-                                        // Multi-section executable: arm PAGE_GUARD on non-EP
-                                        // executable sections so transition out of unpacker stub
-                                        // into the unpacked code section traps at exact OEP!
-                                        ep_armed_for_auto_oep = true;
-                                        for (va, sz, _) in &guarded_ranges {
-                                            let mut old = PAGE_PROTECTION_FLAGS(0);
-                                            if unsafe {
-                                                VirtualProtectEx(
-                                                    child.process,
-                                                    *va as *const c_void,
-                                                    *sz as usize,
-                                                    PAGE_EXECUTE_READ | PAGE_GUARD,
-                                                    &mut old,
-                                                )
-                                            }
-                                            .is_ok()
-                                            {
-                                                saved_prot.insert(*va, old);
-                                            }
-                                        }
-                                    } else {
-                                        // Single executable section (normal non-packed PE): capture at EP
-                                        captured_oep_rva = Some(ep_rva);
-                                        trigger_reason = format!(
-                                            "Auto-OEP captured at EntryPoint RVA 0x{ep_rva:08x} (single code section)"
-                                        );
-                                        break;
+                            }
+                        }
+                    } else if vp_bp_addr == Some(exc_addr) {
+                        let _ = restore_int3(child.process, exc_addr, vp_orig_byte);
+                        if let Ok(mut ctx) = read_thread_context(ev.dwThreadId) {
+                            ctx.Rip = exc_addr;
+                            let lp_addr = ctx.Rcx;
+                            let dw_size = ctx.Rdx;
+                            let fl_new = (ctx.R8 & 0xFF) as u32;
+                            let is_exec = matches!(fl_new, 0x10 | 0x20 | 0x40 | 0x80);
+                            let in_image = lp_addr >= image_base
+                                && lp_addr < image_base.saturating_add(u64::from(image_size));
+                            let in_stub = lp_addr >= ep_sec_range.0 && lp_addr < ep_sec_range.1;
+
+                            if is_exec && in_image && !in_stub {
+                                let ret_bytes = read_memory_resilient(child.process, ctx.Rsp, 8);
+                                if let Ok(ret_va) = read_u64_le(&ret_bytes, 0) {
+                                    if let Ok(ret_orig) = set_int3(child.process, ret_va) {
+                                        let guard_sz =
+                                            dw_size.clamp(0x1000, u64::from(image_size));
+                                        vp_ret_bp = Some((ret_va, ret_orig, lp_addr, guard_sz));
                                     }
+                                }
+                                let _ = write_thread_context(ev.dwThreadId, &ctx);
+                            } else {
+                                ctx.EFlags |= 0x100;
+                                rearm_vp_on_step = true;
+                                let _ = write_thread_context(ev.dwThreadId, &ctx);
+                            }
+                        }
+                    } else if let Some((ret_va, ret_orig, gva, gsz)) = vp_ret_bp {
+                        if exc_addr == ret_va {
+                            let _ = restore_int3(child.process, ret_va, ret_orig);
+                            let _ = rewind_rip_one(ev.dwThreadId);
+                            vp_ret_bp = None;
+
+                            let mut old = PAGE_PROTECTION_FLAGS(0);
+                            if unsafe {
+                                VirtualProtectEx(
+                                    child.process,
+                                    gva as *const c_void,
+                                    gsz as usize,
+                                    PAGE_EXECUTE_READ | PAGE_GUARD,
+                                    &mut old,
+                                )
+                            }
+                            .is_ok()
+                            {
+                                saved_prot.insert(gva, old);
+                                guarded_ranges.push((gva, gsz, "unpacked".to_string()));
+                            }
+                            if let Some(vp_va) = vp_bp_addr {
+                                if let Ok(orig) = set_int3(child.process, vp_va) {
+                                    vp_orig_byte = orig;
                                 }
                             }
                         } else {
@@ -273,14 +338,34 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                     } else {
                         continue_status = DBG_EXCEPTION_NOT_HANDLED;
                     }
+                } else if code == STATUS_SINGLE_STEP {
+                    if rearm_vp_on_step {
+                        rearm_vp_on_step = false;
+                        if let Some(vp_va) = vp_bp_addr {
+                            if let Ok(orig) = set_int3(child.process, vp_va) {
+                                vp_orig_byte = orig;
+                            }
+                        }
+                    }
+                    if let Some((gva, gsz)) = rearm_guard_on_step.take() {
+                        let mut dummy = PAGE_PROTECTION_FLAGS(0);
+                        let _ = unsafe {
+                            VirtualProtectEx(
+                                child.process,
+                                gva as *const c_void,
+                                gsz as usize,
+                                PAGE_EXECUTE_READ | PAGE_GUARD,
+                                &mut dummy,
+                            )
+                        };
+                    }
                 } else if code == STATUS_GUARD_PAGE_VIOLATION && ep_armed_for_auto_oep {
-                    // Check if instruction pointer (RIP) landed in one of our guarded code sections!
-                    if let Ok(rip) = read_thread_rip(ev.dwThreadId) {
-                        if let Some((va, _, sec_name)) = guarded_ranges
+                    if let Ok(mut ctx) = read_thread_context(ev.dwThreadId) {
+                        let rip = ctx.Rip;
+                        if let Some((_, _, sec_name)) = guarded_ranges
                             .iter()
                             .find(|(va, sz, _)| rip >= *va && rip < va.saturating_add(*sz))
                         {
-                            // Restore original protections on all guarded ranges before dumping.
                             for (gva, gsz, _) in &guarded_ranges {
                                 if let Some(&orig_prot) = saved_prot.get(gva) {
                                     let mut dummy = PAGE_PROTECTION_FLAGS(0);
@@ -295,13 +380,23 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                                     };
                                 }
                             }
-                            let _ = va;
                             let oep = rip.saturating_sub(image_base) as u32;
                             captured_oep_rva = Some(oep);
                             trigger_reason = format!(
-                                "PAGE_GUARD cross-section OEP transition into '{sec_name}' at RVA 0x{oep:08x}"
+                                "PAGE_GUARD OEP transition into '{sec_name}' at RVA 0x{oep:08x}"
                             );
                             break;
+                        } else if step_rearm_budget > 0 {
+                            let fault_va = exc.ExceptionInformation[1] as u64;
+                            if let Some((gva, gsz, _)) = guarded_ranges
+                                .iter()
+                                .find(|(va, sz, _)| fault_va >= *va && fault_va < va.saturating_add(*sz))
+                            {
+                                step_rearm_budget -= 1;
+                                rearm_guard_on_step = Some((*gva, *gsz));
+                                ctx.EFlags |= 0x100;
+                                let _ = write_thread_context(ev.dwThreadId, &ctx);
+                            }
                         }
                     }
                 } else {
@@ -314,20 +409,23 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
         let _ = unsafe { ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, continue_status) };
     }
 
-    // Restore any remaining software breakpoint before dumping memory!
     if let Some(bva) = bp_addr {
         let _ = restore_int3(child.process, bva, bp_orig_byte);
+    }
+    if let Some(vp_va) = vp_bp_addr {
+        let _ = restore_int3(child.process, vp_va, vp_orig_byte);
+    }
+    if let Some((ret_va, ret_orig, _, _)) = vp_ret_bp {
+        let _ = restore_int3(child.process, ret_va, ret_orig);
     }
 
     let final_oep = captured_oep_rva.unwrap_or(ep_rva);
     if trigger_reason.is_empty() {
-        trigger_reason = format!(
-            "Fallback snapshot at RVA 0x{final_oep:08x} (timeout/exit reached)"
-        );
+        trigger_reason = format!("Fallback snapshot at RVA 0x{final_oep:08x}");
     }
 
     if image_base == 0 {
-        return Err("Traced child exited before CREATE_PROCESS_DEBUG_EVENT reported image base".to_string());
+        return Err("Traced child exited before image base was reported".to_string());
     }
 
     let dump_size = (image_size as usize).clamp(0x2000, 128 * 1024 * 1024);
@@ -374,6 +472,32 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
         discovered_iat,
         rebuilt,
     })
+}
+
+#[cfg(windows)]
+fn find_virtual_protect_va(proc_handle: windows::Win32::Foundation::HANDLE) -> Option<u64> {
+    use crate::pe_format::{parse_exports, PeLayout};
+    use crate::win_mem::{enumerate_modules, read_memory_resilient};
+
+    let modules = enumerate_modules(proc_handle);
+    for target in ["kernelbase.dll", "kernel32.dll"] {
+        if let Some(m) = modules
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(target))
+        {
+            let img = read_memory_resilient(proc_handle, m.base, (m.size as usize).min(16 * 1024 * 1024));
+            if let Ok(layout) = PeLayout::parse(&img) {
+                for exp in parse_exports(&img, &layout, true, &m.name) {
+                    if exp.forwarder.is_none()
+                        && exp.name.as_deref() == Some("VirtualProtect")
+                    {
+                        return Some(m.base.saturating_add(u64::from(exp.rva)));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -467,7 +591,9 @@ fn restore_int3(
 }
 
 #[cfg(windows)]
-fn read_thread_rip(tid: u32) -> Result<u64, String> {
+fn read_thread_context(
+    tid: u32,
+) -> Result<windows::Win32::System::Diagnostics::Debug::CONTEXT, String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::Debug::{GetThreadContext, CONTEXT, CONTEXT_FLAGS};
     use windows::Win32::System::Threading::{OpenThread, THREAD_GET_CONTEXT};
@@ -480,43 +606,44 @@ fn read_thread_rip(tid: u32) -> Result<u64, String> {
             .map_err(|e| format!("OpenThread({tid}) failed: {e}"))?
     };
     let mut ctx = AlignedContext(CONTEXT::default());
-    ctx.0.ContextFlags = CONTEXT_FLAGS(0x0010_0001); // CONTEXT_AMD64 | CONTEXT_CONTROL
+    ctx.0.ContextFlags = CONTEXT_FLAGS(0x0010_0003);
     let res = unsafe { GetThreadContext(th, &mut ctx.0) };
     unsafe {
         let _ = CloseHandle(th);
     }
     res.map_err(|e| format!("GetThreadContext failed: {e}"))?;
-    Ok(ctx.0.Rip)
+    Ok(ctx.0)
+}
+
+#[cfg(windows)]
+fn write_thread_context(
+    tid: u32,
+    ctx: &windows::Win32::System::Diagnostics::Debug::CONTEXT,
+) -> Result<(), String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::Debug::SetThreadContext;
+    use windows::Win32::System::Threading::{OpenThread, THREAD_SET_CONTEXT};
+
+    #[repr(C, align(16))]
+    struct AlignedContext(windows::Win32::System::Diagnostics::Debug::CONTEXT);
+
+    let th = unsafe {
+        OpenThread(THREAD_SET_CONTEXT, false, tid)
+            .map_err(|e| format!("OpenThread({tid}) failed: {e}"))?
+    };
+    let aligned = AlignedContext(*ctx);
+    let res = unsafe { SetThreadContext(th, &aligned.0) };
+    unsafe {
+        let _ = CloseHandle(th);
+    }
+    res.map_err(|e| format!("SetThreadContext failed: {e}"))
 }
 
 #[cfg(windows)]
 fn rewind_rip_one(tid: u32) -> Result<(), String> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::Debug::{
-        GetThreadContext, SetThreadContext, CONTEXT, CONTEXT_FLAGS,
-    };
-    use windows::Win32::System::Threading::{
-        OpenThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
-    };
-
-    #[repr(C, align(16))]
-    struct AlignedContext(CONTEXT);
-
-    let th = unsafe {
-        OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, false, tid)
-            .map_err(|e| format!("OpenThread({tid}) failed: {e}"))?
-    };
-    let mut ctx = AlignedContext(CONTEXT::default());
-    ctx.0.ContextFlags = CONTEXT_FLAGS(0x0010_0001);
-    let get_res = unsafe { GetThreadContext(th, &mut ctx.0) };
-    if get_res.is_ok() {
-        ctx.0.Rip = ctx.0.Rip.saturating_sub(1);
-        let _ = unsafe { SetThreadContext(th, &ctx.0) };
-    }
-    unsafe {
-        let _ = CloseHandle(th);
-    }
-    get_res.map_err(|e| format!("GetThreadContext failed: {e}"))
+    let mut ctx = read_thread_context(tid)?;
+    ctx.Rip = ctx.Rip.saturating_sub(1);
+    write_thread_context(tid, &ctx)
 }
 
 #[cfg(not(windows))]
