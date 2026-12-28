@@ -1,0 +1,244 @@
+//! Memory-aligned PE32+ unmapper, OEP patcher, IAT rebuilder, and `pe-lens` verifier.
+
+use pe_lens::{analyze_bytes, AnalyzeOptions};
+
+use crate::iat::{append_rebuilt_iat_section, DiscoveredIat};
+use crate::pe_format::{
+    align_up_u32, align_up_usize, compute_pe_checksum, write_u32_le, write_u64_le, PeLayout,
+    DIR_SECURITY,
+};
+use crate::{blake3_hex, sha256_hex, PeLensSummary};
+
+#[derive(Debug, Clone)]
+pub struct RebuildOptions {
+    pub oep_rva: Option<u32>,
+    pub compact: bool,
+    pub strip_security_dir: bool,
+    pub fix_checksum: bool,
+    pub update_image_base: Option<u64>,
+    pub verify_with_pe_lens: bool,
+}
+
+impl Default for RebuildOptions {
+    fn default() -> Self {
+        Self {
+            oep_rva: None,
+            compact: false,
+            strip_security_dir: true,
+            fix_checksum: true,
+            update_image_base: None,
+            verify_with_pe_lens: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RebuildOutput {
+    pub pe_bytes: Vec<u8>,
+    pub effective_oep_rva: u32,
+    pub sha256: String,
+    pub blake3: String,
+    pub iat_rebuilt: bool,
+    pub iat_dlls: usize,
+    pub iat_thunks: usize,
+    pub pe_lens: Option<PeLensSummary>,
+    pub notes: Vec<String>,
+}
+
+/// Converts a memory-aligned PE32+ dump into a valid on-disk PE32+ file, optionally updates
+/// the OEP, appends a reconstructed `.kiwiiat` section, recalculates OptionalHeader CheckSum,
+/// and validates the resulting artifact through `pe-lens`.
+pub fn rebuild_pe_from_memory(
+    mapped_dump: &[u8],
+    discovered_iat: Option<&DiscoveredIat>,
+    opts: &RebuildOptions,
+) -> Result<RebuildOutput, String> {
+    let layout = PeLayout::parse(mapped_dump)?;
+    let mut notes = Vec::new();
+
+    let mut out = if opts.compact {
+        unmap_compact(mapped_dump, &layout, &mut notes)
+    } else {
+        unmap_raw_align(mapped_dump, &layout, &mut notes)
+    };
+
+    let rebuilt_layout = PeLayout::parse(&out)?;
+    let effective_oep_rva = opts.oep_rva.unwrap_or(rebuilt_layout.entry_point_rva);
+    if let Some(oep) = opts.oep_rva {
+        write_u32_le(&mut out, rebuilt_layout.optional_offset + 16, oep);
+        notes.push(format!("Updated AddressOfEntryPoint to 0x{oep:08x}"));
+    }
+
+    if let Some(base) = opts.update_image_base {
+        if rebuilt_layout.is_pe64 {
+            write_u64_le(&mut out, rebuilt_layout.optional_offset + 24, base);
+            notes.push(format!("Updated ImageBase to 0x{base:016x}"));
+        }
+    }
+
+    if opts.strip_security_dir && rebuilt_layout.num_data_dirs as usize > DIR_SECURITY {
+        let dir = rebuilt_layout.data_dirs[DIR_SECURITY];
+        if dir.rva != 0 || dir.size != 0 {
+            let off = rebuilt_layout.data_dirs_offset + DIR_SECURITY * 8;
+            write_u32_le(&mut out, off, 0);
+            write_u32_le(&mut out, off + 4, 0);
+            notes.push("Cleared invalidated Authenticode DIR_SECURITY entry".to_string());
+        }
+    }
+
+    let mut iat_rebuilt = false;
+    let mut iat_dlls = 0usize;
+    let mut iat_thunks = 0usize;
+
+    if let Some(iat) = discovered_iat {
+        if !iat.groups.is_empty() && rebuilt_layout.is_pe64 {
+            match append_rebuilt_iat_section(&mut out, iat) {
+                Ok(summary) => {
+                    iat_rebuilt = true;
+                    iat_dlls = summary.dll_count;
+                    iat_thunks = summary.thunk_count;
+                    notes.push(format!(
+                        "Appended .kiwiiat at RVA 0x{:08x} ({} DLLs, {} thunks)",
+                        summary.section_rva, summary.dll_count, summary.thunk_count
+                    ));
+                }
+                Err(err) => {
+                    notes.push(format!("Skipped .kiwiiat append: {err}"));
+                }
+            }
+        }
+    }
+
+    if opts.fix_checksum {
+        let final_layout = PeLayout::parse(&out)?;
+        let csum = compute_pe_checksum(&out, final_layout.checksum_offset);
+        write_u32_le(&mut out, final_layout.checksum_offset, csum);
+    }
+
+    let pe_lens = if opts.verify_with_pe_lens {
+        match analyze_bytes("dumped.exe", &out, &AnalyzeOptions::default()) {
+            Ok(report) => {
+                let import_functions: usize =
+                    report.pe.imports.iter().map(|d| d.functions.len()).sum();
+                Some(PeLensSummary {
+                    triage_score: u32::from(report.triage.score),
+                    verdict: report.triage.verdict,
+                    entry_point_rva: report.pe.entry_point_rva,
+                    sections: report.pe.sections.len(),
+                    import_dlls: report.pe.imports.len(),
+                    import_functions,
+                    checksum_valid: report.pe.checksum_valid,
+                    signatures: report
+                        .triage
+                        .signatures
+                        .into_iter()
+                        .map(|s| s.name)
+                        .collect(),
+                })
+            }
+            Err(err) => {
+                notes.push(format!("pe-lens verification warning: {err}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(RebuildOutput {
+        sha256: sha256_hex(&out),
+        blake3: blake3_hex(&out),
+        pe_bytes: out,
+        effective_oep_rva,
+        iat_rebuilt,
+        iat_dlls,
+        iat_thunks,
+        pe_lens,
+        notes,
+    })
+}
+
+/// Raw-align unmapping: keeps the memory image layout intact and rewrites each section's
+/// `PointerToRawData = VirtualAddress` and `SizeOfRawData = VirtualSize` so RVAs equal file offsets.
+fn unmap_raw_align(mapped: &[u8], layout: &PeLayout, notes: &mut Vec<String>) -> Vec<u8> {
+    let mut out = mapped.to_vec();
+    let max_needed = layout
+        .sections
+        .iter()
+        .map(|s| {
+            let va = s.virtual_address as usize;
+            let vs = align_up_u32(s.virtual_size.max(s.raw_size), layout.section_alignment) as usize;
+            va.saturating_add(vs)
+        })
+        .max()
+        .unwrap_or(out.len())
+        .min(out.len());
+
+    for (idx, sec) in layout.sections.iter().enumerate() {
+        let next_va = layout
+            .sections
+            .get(idx + 1)
+            .map(|n| n.virtual_address)
+            .unwrap_or(max_needed as u32);
+        let available = (out.len() as u32).saturating_sub(sec.virtual_address);
+        let span = if next_va > sec.virtual_address {
+            (next_va - sec.virtual_address).min(available)
+        } else {
+            sec.virtual_size.max(sec.raw_size).min(available)
+        };
+        let aligned_raw = align_up_u32(span, layout.file_alignment).min(available);
+        write_u32_le(&mut out, sec.header_offset + 8, span.max(sec.virtual_size));
+        write_u32_le(&mut out, sec.header_offset + 16, aligned_raw);
+        write_u32_le(&mut out, sec.header_offset + 20, sec.virtual_address);
+    }
+
+    notes.push("Unmapped memory image with raw-align layout (PointerToRawData = VirtualAddress)".to_string());
+    out
+}
+
+/// Compact unmapping: packs section slices tightly at `FileAlignment` boundaries while
+/// trimming trailing zero slack from each section.
+fn unmap_compact(mapped: &[u8], layout: &PeLayout, notes: &mut Vec<String>) -> Vec<u8> {
+    let file_align = (layout.file_alignment as usize).max(0x200);
+    let hdr_size = align_up_usize(
+        (layout.size_of_headers as usize).max(layout.section_table_offset + layout.sections.len() * 40),
+        file_align,
+    );
+    let mut out = vec![0u8; hdr_size];
+    let copy_hdr = hdr_size.min(mapped.len());
+    out[..copy_hdr].copy_from_slice(&mapped[..copy_hdr]);
+    write_u32_le(&mut out, layout.optional_offset + 60, hdr_size as u32);
+
+    for sec in &layout.sections {
+        let va = sec.virtual_address as usize;
+        let span = sec.virtual_size.max(sec.raw_size) as usize;
+        let slice = if va < mapped.len() {
+            let end = va.saturating_add(span).min(mapped.len());
+            &mapped[va..end]
+        } else {
+            &[]
+        };
+
+        // Trim trailing zero padding but keep non-zero bytes plus file-alignment rounding.
+        let non_zero_len = slice
+            .iter()
+            .rposition(|&b| b != 0)
+            .map(|pos| pos + 1)
+            .unwrap_or(0);
+        let raw_size = align_up_usize(non_zero_len, file_align);
+        let raw_off = if raw_size > 0 { out.len() } else { 0 };
+
+        if raw_size > 0 {
+            let start = out.len();
+            out.resize(start + raw_size, 0);
+            let copy_len = non_zero_len.min(slice.len());
+            out[start..start + copy_len].copy_from_slice(&slice[..copy_len]);
+        }
+
+        write_u32_le(&mut out, sec.header_offset + 16, raw_size as u32);
+        write_u32_le(&mut out, sec.header_offset + 20, raw_off as u32);
+    }
+
+    notes.push("Unmapped memory image with compact FileAlignment section packing".to_string());
+    out
+}

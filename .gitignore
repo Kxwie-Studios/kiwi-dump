@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+*.exe
+*.bin
+*.html
+!src/ui_template.html
+.DS_Store
