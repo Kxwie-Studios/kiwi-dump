@@ -9,7 +9,7 @@
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="License: MIT" /></a>
   </p>
   <p>
-    Local workstation UI, CLI, and Rust library for defensive Windows PE32+ memory analysis. Flags unbacked executable pages, wiped or unlinked modules, suspicious thread start addresses, and relocation-normalized disk-vs-memory `.text` hooks. Traces packed binaries to OEP via `VirtualProtect` + `VirtualAlloc` + `PAGE_GUARD`, rebuilds `.kiwiiat`, exports relocation-safe YARA rules, and checks the result with <a href="https://github.com/Kxwie-Studios/pe-lens">pe-lens</a>.
+    Native-style loopback workstation UI, CLI, and Rust library for defensive Windows PE32+ memory analysis. Separates expected JIT/runtime allocations (CLR, V8, Chakra, JVM, D3D WARP, ATL) from real implants, resolves inline hook detour destinations, masks Windows 10/11 DVRT and CFG loader patches, traces packed binaries to OEP via <code>VirtualProtect</code> + <code>VirtualAlloc</code> + <code>PAGE_GUARD</code>, rebuilds <code>.kiwiiat</code>, exports relocation-safe YARA rules, and validates output with <a href="https://github.com/Kxwie-Studios/pe-lens">pe-lens</a>.
   </p>
   <p>
     <a href="https://github.com/Kxwie-Studios/kiwi-dump/releases/latest">Releases</a> ·
@@ -20,34 +20,34 @@
 
 ## What it does
 
-`kiwi-dump` starts as a loopback desktop workstation UI (`127.0.0.1`) or runs headless from the CLI. It splits memory forensics into five stages:
+`kiwi-dump` starts as a loopback desktop workstation (`127.0.0.1`) or runs headless from the CLI.
 
 | Stage | Mechanism |
 | --- | --- |
-| Live memory and thread scan | Walks `VirtualQueryEx` regions, all loaded modules via `QueryWorkingSetEx` private-page checks, `TH32CS_SNAPTHREAD` + `NtQueryInformationThread` start addresses and live `RIP`, and `GetProcessMitigationPolicy` (`DEP`, `ASLR`, `CFG`, `ACG`, `CIG`). |
-| Hook diffing | Relocates each on-disk PE via `DIR_BASERELOC`, masks IAT, delay-import, and Windows 10/11 `DynamicValueRelocTable` (`DVRT`) loader patches, and disassembles remaining `.text` mismatches alongside cross-module IAT detours. |
-| Auto-OEP tracing | Launches a target under `DEBUG_ONLY_THIS_PROCESS` with `VirtualProtect` and `VirtualAlloc` interception plus page-aligned `PAGE_GUARD` and Trap Flag re-arming (16,384 step budget) to catch unpacked transitions into either in-image sections or newly allocated regions. |
-| IAT reconstruction and unmapping | Resolves 4-pass multi-hop export forwarders and `api-ms-win-*` API sets, scans x86_64 RIP-relative thunks (`FF 15`, `FF 25`, `48/4C 8B [rip+disp32]`), builds a clean `.kiwiiat` section, recalculates PE `CheckSum`, and validates through `pe_lens::analyze_bytes`. |
-| Diffing and YARA export | Pins a baseline scan to diff new executable allocations, protection escalations (`RW- -> RWX`), hooks, and threads over time, and generates relocation-safe YARA rules by wildcarding x64 RIP-relative 32-bit displacements. |
+| Runtime-aware memory and thread scan | Detects loaded runtimes (`CLR`, `Chakra`, `V8`, `JVM`, `ShaderJIT`, `ATL`, `Native`) so clean Windows processes (`powershell.exe`, `explorer.exe`, `SearchHost.exe`, `TextInputHost.exe`) scan `Clean (0/100)` with JIT heaps and CLR write-barrier pages separated into `INFO`, while unbacked PE images, wiped headers, `gs:[0x60]` shellcode, unlinked PEB modules, and suspicious threads always alert `HIGH`. |
+| Detour-resolving hook diffing | Relocates each on-disk PE via `DIR_BASERELOC`, masks IAT, delay-import, CFG dispatch pointers, and DVRT v1/v2 loader patches, skips ring-0 `IMAGE_SUBSYSTEM_NATIVE` resource views, classifies CLR self-patches as `INFO`, and decodes live `E9`/`E8`/`FF 25`/`mov rax, imm64; jmp rax` hooks to resolve exact detour target modules or unbacked addresses. |
+| Auto-OEP tracing | Launches a target under `DEBUG_ONLY_THIS_PROCESS` (with optional `--args`) using `VirtualProtect` and `VirtualAlloc` interception plus page-aligned `PAGE_GUARD` and Trap Flag re-arming (16,384 step budget), recording an ordered debugger event timeline and catching OEP in both in-image and reflective allocations. |
+| IAT reconstruction and unmapping | Resolves 4-pass multi-hop export forwarders and `api-ms-win-*` API sets, scans x86_64 RIP-relative thunks (`FF 15`, `FF 25`, `48/4C 8B [rip+disp32]`), synthesizes `.kiwiiat`, recalculates PE `CheckSum`, and validates through `pe_lens::analyze_bytes`. |
+| Diffing and YARA export | Pins a baseline scan to diff new executable allocations, protection escalations (`RW- -> RWX`), actionable hooks, and threads, and generates relocation-safe YARA rules from actionable findings only. |
 
 ### Workstation UI
 
-Running `kiwi-dump` with no arguments (or `kiwi-dump ui`) binds `127.0.0.1` with a per-session `X-Kiwi-Dump-Token` header, `X-Frame-Options: DENY`, strict CSP, and a loopback `Host` allowlist. The UI has a process picker, process mitigation badges, clickable executable memory map, filterable module/memory views, byte-diffed inline hook and IAT hook tables, thread forensics, baseline snapshot diffing, symbol-annotated hex + disassembly with clickable branch navigation (`Alt+Left` / `Alt+Right`) and live 64 KB pattern search, inline dump/trace controls, and Blob export for YARA, HTML, JSON, and rebuilt `.exe` files.
+Running `kiwi-dump` with no arguments (or `kiwi-dump ui`) binds `127.0.0.1` with a per-session `X-Kiwi-Dump-Token` header, `X-Frame-Options: DENY`, strict CSP, and a loopback `Host` allowlist. The UI uses a dense 3-pane desktop workbench layout: process rail on the left, compact single-line telemetry/mitigations bar and dense sortable tables (`Findings`, `Hooks`, `Memory`, `Modules`, `Threads`, `Trace & Unpack`, `Baseline Diff`) in the center with a toggle for filtered runtime/JIT info, and a docked bottom inspector showing side-by-side 16-byte hex + symbol-annotated x86_64 disassembly (with clickable branch targets, `Alt+Left`/`Alt+Right` navigation, and 64 KB hex/ASCII search) and byte-level disk-vs-live hook diffs.
 
 ### Defensive scope guard
 
-`kiwi-dump` refuses Windows credential authorities, defender services, and kernel/session processes (`lsass.exe`, `lsaiso.exe`, `csrss.exe`, `smss.exe`, `wininit.exe`, `services.exe`, `winlogon.exe`, `msmpeng.exe`, `mpdefendercoreservice.exe`, `sgrmbroker.exe`, PID `<= 4`), verifies the real executable path after `OpenProcess` via `QueryFullProcessImageNameW` to eliminate PID reuse races, and rejects UNC network paths in `trace`.
+`kiwi-dump` refuses Windows credential authorities, defender services, and kernel/session processes (`lsass.exe`, `lsaiso.exe`, `csrss.exe`, `smss.exe`, `wininit.exe`, `services.exe`, `winlogon.exe`, `msmpeng.exe`, `mpdefendercoreservice.exe`, `sgrmbroker.exe`, PID `<= 4`), verifies the real executable path after `OpenProcess` via `QueryFullProcessImageNameW`, and rejects UNC network paths in `trace`.
 
 ## Usage
 
 ```bash
-# Launch standalone workstation window
+# Launch standalone desktop workbench
 kiwi-dump
 
 # List inspectable processes
 kiwi-dump ps
 
-# Run forensic scan (JSON, standalone HTML report, or relocation-safe YARA rule)
+# Run forensic scan (JSON, standalone HTML snapshot, or relocation-safe YARA rule)
 kiwi-dump scan 4812
 kiwi-dump scan 4812 --html report.html --yara sample.yar
 
@@ -55,7 +55,7 @@ kiwi-dump scan 4812 --html report.html --yara sample.yar
 kiwi-dump dump 4812 --out dumped.exe
 
 # Launch a packed binary under the Win32 debugger, catch OEP, dump, and rebuild IAT
-kiwi-dump trace packed.exe --mode oep --out unpacked.exe --json
+kiwi-dump trace packed.exe --mode oep --args "--test" --out unpacked.exe --json
 
 # Offline memory-dump unmapper (Windows, Linux, and macOS)
 kiwi-dump rebuild raw_mem.bin --oep 0x1000 --out fixed.exe --json

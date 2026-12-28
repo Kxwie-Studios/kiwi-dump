@@ -15,6 +15,7 @@ pub struct TraceOptions {
     pub mode: TraceMode,
     pub rebuild_iat: bool,
     pub timeout_ms: u64,
+    pub args: Option<String>,
     pub rebuild: RebuildOptions,
 }
 
@@ -24,6 +25,7 @@ impl Default for TraceOptions {
             mode: TraceMode::AutoOep,
             rebuild_iat: true,
             timeout_ms: 8000,
+            args: None,
             rebuild: RebuildOptions::default(),
         }
     }
@@ -35,6 +37,7 @@ pub struct TraceOutcome {
     pub image_base: u64,
     pub captured_oep_rva: u32,
     pub trigger_reason: String,
+    pub trace_events: Vec<String>,
     pub loaded_dlls: usize,
     pub discovered_iat: DiscoveredIat,
     pub rebuilt: RebuildOutput,
@@ -79,9 +82,11 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
 
     let mut app_name: Vec<u16> = sample_path.to_string_lossy().encode_utf16().collect();
     app_name.push(0);
-    let mut cmdline: Vec<u16> = format!("\"{}\"", sample_path.display())
-        .encode_utf16()
-        .collect();
+    let cmd_str = match opts.args.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(extra) => format!("\"{}\" {extra}", sample_path.display()),
+        None => format!("\"{}\"", sample_path.display()),
+    };
+    let mut cmdline: Vec<u16> = cmd_str.encode_utf16().collect();
     cmdline.push(0);
 
     let si = STARTUPINFOW {
@@ -173,6 +178,12 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
     let mut captured_oep_rva: Option<u32> = None;
     let mut captured_base_override: Option<u64> = None;
     let mut trigger_reason = String::new();
+    let mut trace_events: Vec<String> = Vec::new();
+    let mut push_event = |msg: String| {
+        if trace_events.len() < 64 {
+            trace_events.push(msg);
+        }
+    };
 
     let arm_guard_range = |proc_h: HANDLE,
                            va: u64,
@@ -232,6 +243,9 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                 if let Ok(layout) = PeLayout::parse(&hdr) {
                     image_size = layout.size_of_image;
                     ep_rva = layout.entry_point_rva;
+                    push_event(format!(
+                        "CREATE_PROCESS pid={child_pid} base=0x{image_base:016x} ep=0x{ep_rva:08x} size=0x{image_size:x}"
+                    ));
                     let mut ep_sec_idx: Option<usize> = None;
                     if let Some((idx, sec)) = layout.sections.iter().enumerate().find(|(_, s)| {
                         let span = s.virtual_size.max(s.raw_size).max(0x1000);
@@ -440,6 +454,9 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                                         } else {
                                             "virtual_alloc"
                                         };
+                                        push_event(format!(
+                                            "VirtualProtect exec -> PAGE_GUARD 0x{ava:016x} (0x{asz:x}, {label})"
+                                        ));
                                         guarded_ranges.push((ava, asz, label.to_string()));
                                     }
                                     if let Some(vp_va) = vp_bp_addr {
@@ -458,6 +475,9 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                                                 gsz,
                                                 &mut saved_prot,
                                             ) {
+                                                push_event(format!(
+                                                    "VirtualAlloc exec -> PAGE_GUARD 0x{ava:016x} (0x{asz:x})"
+                                                ));
                                                 guarded_ranges.push((
                                                     ava,
                                                     asz,
@@ -541,6 +561,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                                     "PAGE_GUARD OEP transition into VirtualAlloc region 0x{gva:016x} at RVA 0x{oep:08x}"
                                 );
                             }
+                            push_event(trigger_reason.clone());
                             break;
                         } else if step_rearm_budget > 0 {
                             let fault_va = exc.ExceptionInformation[1] as u64;
@@ -644,6 +665,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
         image_base: dump_base,
         captured_oep_rva: final_oep,
         trigger_reason,
+        trace_events,
         loaded_dlls: loaded_dlls.max(modules.len()),
         discovered_iat,
         rebuilt,

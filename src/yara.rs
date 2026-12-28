@@ -73,7 +73,7 @@ pub fn generate_yara_rule(report: &ScanReport) -> String {
     let mut out = String::new();
     out.push_str(&format!("rule kiwi_dump_{ident}_pid_{} {{\n", report.pid));
     out.push_str("    meta:\n");
-    out.push_str("        generator = \"kiwi-dump v1.1.0\"\n");
+    out.push_str("        generator = \"kiwi-dump v1.2.0\"\n");
     out.push_str(&format!(
         "        process = \"{}\"\n",
         escape_yara_str(&report.process_name)
@@ -90,7 +90,12 @@ pub fn generate_yara_rule(report: &ScanReport) -> String {
     let mut str_vars = Vec::new();
     let mut seen_patterns: Vec<String> = Vec::new();
 
-    for diff in report.hook_diffs.iter().take(6) {
+    for diff in report
+        .hook_diffs
+        .iter()
+        .filter(|d| d.classification != "RUNTIME_SELF_PATCH")
+        .take(6)
+    {
         let raw = parse_hex_tokens(&diff.live_hex);
         if raw.len() >= 5 {
             let pat = wildcard_relocatable_x64(&raw);
@@ -103,7 +108,12 @@ pub fn generate_yara_rule(report: &ScanReport) -> String {
         }
     }
 
-    for anom in report.anomalies.iter().take(8) {
+    for anom in report
+        .anomalies
+        .iter()
+        .filter(|a| a.severity != "INFO")
+        .take(8)
+    {
         if let Some(ref hx) = anom.sample_hex {
             let raw = parse_hex_tokens(hx);
             if raw.len() >= 8 && raw.iter().any(|&b| b != 0 && b != 0x90) {

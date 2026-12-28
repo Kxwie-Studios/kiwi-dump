@@ -5,400 +5,936 @@
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>kiwi-dump</title>
 <style>
-  :root {
-    --bg: #0a0b0e;
-    --chrome: #0f1116;
-    --surface: #13161d;
-    --surface-hover: #181c25;
-    --line: rgba(255, 255, 255, 0.075);
-    --line-strong: rgba(255, 255, 255, 0.13);
-    --ink: #eceef2;
-    --ink-2: #a0a8b8;
-    --ink-3: #687082;
-    --accent: #5b9cf6;
-    --accent-bg: rgba(91, 156, 246, 0.11);
-    --good: #3fb984;
-    --warn: #e0a24a;
-    --danger: #e55353;
-    --mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
-    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  }
-  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.14) transparent; }
-  *::-webkit-scrollbar { width: 6px; height: 6px; }
-  *::-webkit-scrollbar-track { background: transparent; }
-  *::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 999px; }
-  *::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.24); }
-  html, body {
-    margin: 0; padding: 0; height: 100%;
-    background: var(--bg); color: var(--ink);
-    font-family: var(--sans); font-size: 12.5px; line-height: 1.45;
-    -webkit-font-smoothing: antialiased;
-  }
-  .app {
-    display: grid;
-    grid-template-columns: 272px 1fr;
-    grid-template-rows: 44px 1fr;
-    height: 100vh;
-    overflow: hidden;
-  }
-  .topbar {
-    grid-column: 1 / -1;
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 0 14px;
-    background: var(--chrome);
-    border-bottom: 1px solid var(--line);
-    gap: 12px;
-  }
-  .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; letter-spacing: -0.015em; white-space: nowrap; }
-  .brand svg { width: 18px; height: 18px; display: block; }
-  .brand-tag { color: var(--ink-3); font-family: var(--mono); font-size: 11px; font-weight: 400; }
-  .status {
-    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    color: var(--ink-3); font-family: var(--mono); font-size: 11px;
-  }
-  .actions { display: flex; align-items: center; gap: 6px; }
-  button {
-    background: transparent; color: var(--ink-2);
-    border: 1px solid var(--line-strong); border-radius: 5px;
-    padding: 4px 9px; font-size: 11.5px; font-family: var(--sans); font-weight: 500;
-    cursor: pointer; transition: background .12s, color .12s, border-color .12s;
-  }
-  button:hover:not(:disabled) { background: var(--surface-hover); color: var(--ink); border-color: rgba(255,255,255,0.22); }
-  button:disabled { opacity: 0.35; cursor: default; }
-  button.primary { background: var(--ink); color: #0a0b0e; border-color: var(--ink); }
-  button.primary:hover:not(:disabled) { background: #ffffff; color: #0a0b0e; }
-  button.ghost { border-color: transparent; padding: 3px 7px; color: var(--ink-2); }
-  button.ghost:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--line); color: var(--ink); }
-  button.pill-btn { padding: 3px 8px; font-size: 11px; border-color: var(--line); color: var(--ink-3); }
-  button.pill-btn.active { border-color: rgba(91,156,246,0.45); color: #c7dfff; background: var(--accent-bg); }
-  button.quit { border-color: transparent; color: var(--ink-3); }
-  button.quit:hover { color: var(--danger); background: rgba(229,83,83,0.1); }
+:root {
+  --bg: #111317;
+  --panel: #15181e;
+  --surface: #1a1e26;
+  --hover: #1f242e;
+  --sel: #222a38;
+  --line: #252a35;
+  --line2: #313847;
+  --ink: #d8dde7;
+  --ink2: #929cae;
+  --ink3: #636d80;
+  --accent: #4c8bf5;
+  --danger: #e06c75;
+  --warn: #d19a66;
+  --good: #62b88f;
+  --mono: "JetBrains Mono", Consolas, "Cascadia Mono", monospace;
+  --sans: "Segoe UI", Inter, -apple-system, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2b313e transparent;
+}
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #2b313e; }
+::-webkit-scrollbar-thumb:hover { background: #3b4456; }
+::-webkit-scrollbar-corner { background: transparent; }
 
-  .sidebar {
-    background: var(--chrome);
-    border-right: 1px solid var(--line);
-    display: flex; flex-direction: column; overflow: hidden;
-  }
-  .side-search { padding: 10px 10px 8px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 7px; }
-  input[type="search"], input[type="text"], input[type="number"], select {
-    width: 100%; background: var(--bg); color: var(--ink);
-    border: 1px solid var(--line); border-radius: 5px;
-    padding: 5px 8px; font-size: 12px; font-family: var(--sans); outline: none;
-  }
-  input:focus, select:focus { border-color: var(--accent); }
-  .side-meta {
-    display: flex; align-items: center; justify-content: space-between;
-    font-size: 11px; color: var(--ink-3);
-  }
-  .toggle-lbl { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; font-size: 11.5px; color: var(--ink-2); }
-  .toggle-lbl input { accent-color: var(--accent); margin: 0; }
-  .proc-list { flex: 1; overflow-y: auto; padding: 4px 6px; }
-  .proc-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 5px 8px; border-radius: 4px; cursor: pointer;
-    border-left: 2px solid transparent; margin-bottom: 1px; outline: none;
-  }
-  .proc-row:hover, .proc-row:focus { background: var(--surface); }
-  .proc-row.active { background: var(--accent-bg); border-left-color: var(--accent); }
-  .proc-row.protected { opacity: 0.42; cursor: not-allowed; }
-  .proc-name { font-size: 12px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 162px; }
-  .proc-pid { font-family: var(--mono); font-size: 11px; color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.shell {
+  display: grid;
+  grid-template-rows: 32px 1fr 22px;
+  height: 100vh;
+}
 
-  .workspace { display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
-  .telemetry {
-    display: flex; align-items: stretch; flex-wrap: nowrap;
-    background: var(--chrome); border-bottom: 1px solid var(--line);
-    padding: 0 16px; min-height: 46px; overflow-x: auto;
-  }
-  .t-cell {
-    display: flex; flex-direction: column; justify-content: center;
-    padding: 7px 14px 7px 0; margin-right: 14px;
-    border-right: 1px solid var(--line); white-space: nowrap;
-  }
-  .t-cell:last-child { border-right: none; margin-right: 0; }
-  .t-k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-3); }
-  .t-v { font-family: var(--mono); font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--ink); }
-  .t-v.good { color: var(--good); }
-  .t-v.warn { color: var(--warn); }
-  .t-v.danger { color: var(--danger); }
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  padding: 0 10px;
+  gap: 10px;
+  user-select: none;
+}
+.brand-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.brand-row svg { width: 15px; height: 15px; flex-shrink: 0; }
+.brand-title { font-weight: 600; font-size: 12.5px; color: var(--ink); letter-spacing: -0.01em; }
+.brand-ver { font-family: var(--mono); font-size: 10.5px; color: var(--ink3); }
+.vsep { width: 1px; height: 14px; background: var(--line2); flex-shrink: 0; }
+.top-target {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.tb-btn {
+  background: transparent;
+  color: var(--ink2);
+  border: 1px solid transparent;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  font-family: var(--sans);
+  cursor: pointer;
+  border-radius: 2px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.tb-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+  border-color: var(--line);
+}
+.tb-btn.primary {
+  color: #dce9ff;
+  background: #1c2c47;
+  border-color: #2d4b7c;
+}
+.tb-btn.primary:hover:not(:disabled) {
+  background: #23385b;
+  border-color: var(--accent);
+}
+.tb-btn.danger:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: rgba(224,108,117,0.35);
+}
+.tb-btn:disabled { opacity: 0.35; cursor: default; }
 
-  .mit-strip {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 6px 16px; border-bottom: 1px solid var(--line); background: var(--bg);
-    font-size: 11px; color: var(--ink-3); flex-wrap: wrap;
-  }
-  .mit-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .mit-badge {
-    font-family: var(--mono); font-size: 10px; padding: 1px 6px; border-radius: 3px;
-    border: 1px solid var(--line); color: var(--ink-3); background: var(--chrome);
-  }
-  .mit-badge.on { border-color: rgba(63,185,132,0.35); color: #79d8ad; background: rgba(63,185,132,0.08); }
-  .mit-badge.off { border-color: rgba(224,162,74,0.28); color: #e2b46d; background: rgba(224,162,74,0.06); }
+.body {
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  min-height: 0;
+}
+.body.offline { grid-template-columns: 1fr; }
 
-  .mem-strip {
-    padding: 8px 16px 10px; border-bottom: 1px solid var(--line); background: var(--bg);
-    display: flex; flex-direction: column; gap: 6px;
-  }
-  .mem-strip-hdr { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--ink-3); }
-  .legend { display: flex; align-items: center; gap: 12px; font-family: var(--mono); font-size: 10.5px; }
-  .leg-item { display: inline-flex; align-items: center; gap: 5px; }
-  .dot { width: 7px; height: 7px; border-radius: 2px; display: inline-block; }
-  .mem-svg { width: 100%; height: 20px; display: block; border-radius: 3px; background: var(--surface); border: 1px solid var(--line); }
-  .mem-svg rect.clickable { cursor: pointer; transition: opacity .12s; }
-  .mem-svg rect.clickable:hover { opacity: 1 !important; }
+.sidebar {
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.side-ctrl {
+  padding: 6px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.inp {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  padding: 4px 7px;
+  font-size: 11.5px;
+  font-family: var(--mono);
+  outline: none;
+  border-radius: 2px;
+}
+.inp:focus { border-color: var(--accent); }
+.inp::placeholder { color: var(--ink3); }
+.side-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--ink3);
+}
+.chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--ink2);
+  font-size: 11px;
+}
+.chk input { margin: 0; accent-color: var(--accent); }
 
-  .tabbar {
-    display: flex; align-items: center; gap: 2px;
-    padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--bg); overflow-x: auto;
-  }
-  .tab {
-    padding: 8px 10px; font-size: 12px; font-weight: 500; color: var(--ink-3);
-    cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px;
-    display: inline-flex; align-items: center; gap: 6px; transition: color .12s; white-space: nowrap; outline: none;
-  }
-  .tab:hover, .tab:focus { color: var(--ink-2); }
-  .tab.active { color: var(--ink); border-bottom-color: var(--accent); }
-  .tab-cnt { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); }
+.proc-hdr {
+  display: grid;
+  grid-template-columns: 1fr 50px;
+  padding: 4px 8px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink3);
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  user-select: none;
+}
+.proc-hdr span:last-child { text-align: right; }
+.proc-list {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.proc-row {
+  display: grid;
+  grid-template-columns: 1fr 50px;
+  align-items: center;
+  padding: 3px 8px;
+  height: 23px;
+  border-bottom: 1px solid rgba(37,42,53,0.45);
+  border-left: 2px solid transparent;
+  cursor: pointer;
+  font-size: 11.5px;
+}
+.proc-row:hover { background: var(--hover); }
+.proc-row.active {
+  background: var(--sel);
+  border-left-color: var(--accent);
+}
+.proc-row.locked { opacity: 0.42; cursor: not-allowed; }
+.proc-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+}
+.proc-pid {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink3);
+  text-align: right;
+}
 
-  .content { flex: 1; overflow-y: auto; padding: 14px 16px 24px; }
-  .panel { display: none; }
-  .panel.active { display: block; }
+.workspace {
+  display: grid;
+  grid-template-rows: 28px 1fr 276px;
+  min-width: 0;
+  min-height: 0;
+}
+.workspace.dock-collapsed {
+  grid-template-rows: 28px 1fr 27px;
+}
 
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th {
-    text-align: left; font-size: 10.5px; font-weight: 500; text-transform: uppercase;
-    letter-spacing: 0.05em; color: var(--ink-3); padding: 6px 8px;
-    border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg);
-  }
-  td { padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  tr:hover td { background: rgba(255,255,255,0.018); }
-  .mono { font-family: var(--mono); font-size: 11.5px; font-variant-numeric: tabular-nums; }
-  .muted { color: var(--ink-3); font-size: 11px; }
-  .copyable { cursor: pointer; }
-  .copyable:hover { color: var(--accent); }
-  .tag {
-    display: inline-block; padding: 1px 6px; border-radius: 3px;
-    font-family: var(--mono); font-size: 10px; font-weight: 500; letter-spacing: 0.02em;
-  }
-  .tag.HIGH, .tag.RWX { background: rgba(229,83,83,0.14); color: #f08080; }
-  .tag.MEDIUM { background: rgba(224,162,74,0.14); color: #eab668; }
-  .tag.CLEAN { background: rgba(63,185,132,0.12); color: #67cfa0; }
-  .tag.RX { background: rgba(91,156,246,0.12); color: #8ab8fa; }
-  .disasm-mini { font-family: var(--mono); font-size: 11px; color: var(--ink-2); margin-top: 3px; }
-  .ioc-row { margin-top: 3px; display: flex; flex-wrap: wrap; gap: 4px; }
-  .ioc-chip { font-family: var(--mono); font-size: 10px; color: var(--accent); background: var(--accent-bg); padding: 1px 5px; border-radius: 3px; }
+.ctx-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 11px;
+  gap: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.ctx-left, .ctx-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.dot.clean { background: var(--good); }
+.dot.review { background: var(--warn); }
+.dot.susp { background: var(--danger); }
+.kv { color: var(--ink3); }
+.kv b { color: var(--ink); font-weight: 500; }
+.kv.danger b { color: var(--danger); }
+.kv.warn b { color: var(--warn); }
+.kv.good b { color: var(--good); }
+.mit-tok { color: var(--ink3); font-size: 10.5px; }
+.mit-tok.on { color: var(--ink2); }
 
-  .diff-box {
-    border: 1px solid var(--line); border-radius: 5px; margin-bottom: 10px;
-    background: var(--chrome); overflow: hidden;
-  }
-  .diff-hdr {
-    display: flex; justify-content: space-between; align-items: center; gap: 10px;
-    padding: 7px 10px; border-bottom: 1px solid var(--line);
-    font-family: var(--mono); font-size: 11.5px;
-  }
-  .diff-cols { display: grid; grid-template-columns: 1fr 1fr; }
-  .diff-col { padding: 8px 10px; font-family: var(--mono); font-size: 11px; }
-  .diff-col:first-child { border-right: 1px solid var(--line); background: rgba(63,185,132,0.03); }
-  .diff-col:last-child { background: rgba(229,83,83,0.04); }
-  .diff-lbl { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-3); margin-bottom: 4px; }
-  .b-same { color: var(--ink-3); }
-  .b-del { color: #79d8ad; background: rgba(63,185,132,0.14); padding: 0 2px; border-radius: 2px; }
-  .b-add { color: #f28d8d; background: rgba(229,83,83,0.16); padding: 0 2px; border-radius: 2px; }
+.main-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg);
+}
+.tabbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  padding: 0 8px 0 0;
+  height: 28px;
+  flex-shrink: 0;
+}
+.tabs {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+}
+.tab {
+  background: transparent;
+  border: none;
+  border-right: 1px solid var(--line);
+  border-bottom: 2px solid transparent;
+  color: var(--ink2);
+  padding: 0 12px;
+  font-size: 11.5px;
+  font-family: var(--sans);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tab:hover { color: var(--ink); background: var(--hover); }
+.tab.active {
+  color: var(--ink);
+  background: var(--bg);
+  border-bottom-color: var(--accent);
+}
+.tab-cnt {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--ink3);
+}
+.tab-cnt.alert { color: var(--danger); }
+.tab-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.mini-inp {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  padding: 2px 6px;
+  font-size: 11px;
+  font-family: var(--mono);
+  outline: none;
+  border-radius: 2px;
+  height: 20px;
+  width: 170px;
+}
+.mini-inp:focus { border-color: var(--accent); }
 
-  .split-view { display: grid; grid-template-columns: 1.1fr 1fr; gap: 12px; }
-  .code-pane {
-    background: var(--chrome); border: 1px solid var(--line); border-radius: 5px;
-    padding: 10px 12px; font-family: var(--mono); font-size: 11.5px;
-    white-space: pre; overflow: auto; max-height: 440px; color: var(--ink-2);
-  }
-  .va-link { color: var(--accent); cursor: pointer; text-decoration: underline; text-decoration-color: rgba(91,156,246,0.4); }
-  .va-link:hover { color: #9fc5ff; }
-  .sym-note { color: var(--good); }
-  .toolbar-row { display: flex; gap: 7px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
-  .section-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-3); margin: 14px 0 8px; }
-  .iat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 12px; }
-  .iat-card { background: var(--chrome); border: 1px solid var(--line); border-radius: 5px; padding: 9px 11px; }
-  .iat-card h4 { margin: 0 0 6px; font-family: var(--mono); font-size: 11.5px; color: var(--accent); font-weight: 500; }
-  .iat-card ul { margin: 0; padding-left: 15px; font-family: var(--mono); font-size: 11px; color: var(--ink-2); max-height: 170px; overflow-y: auto; }
-  .hits-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
-  .empty { color: var(--ink-3); padding: 32px 16px; text-align: center; font-size: 12px; }
+.pane-scroll {
+  flex: 1;
+  overflow: auto;
+  min-height: 0;
+}
+.hidden { display: none !important; }
+
+table.grid {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+table.grid thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface);
+  color: var(--ink3);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  text-align: left;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid rgba(37,42,53,0.6);
+  white-space: nowrap;
+  user-select: none;
+}
+table.grid thead th:last-child { border-right: none; }
+table.grid tbody tr {
+  height: 24px;
+  border-bottom: 1px solid rgba(37,42,53,0.55);
+  cursor: pointer;
+}
+table.grid tbody tr:hover { background: var(--hover); }
+table.grid tbody tr.sel-row { background: var(--sel); }
+table.grid tbody td {
+  padding: 3px 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  font-size: 11.5px;
+}
+.mono { font-family: var(--mono); font-size: 11px; }
+.num { text-align: right; font-family: var(--mono); font-size: 11px; }
+.muted { color: var(--ink3); }
+.dim { color: var(--ink2); }
+.c-hi { color: var(--danger); font-weight: 600; }
+.c-med { color: var(--warn); font-weight: 600; }
+.c-info { color: var(--ink3); }
+.c-ok { color: var(--good); }
+.c-acc { color: #79aef8; }
+
+.sev-cell {
+  border-left: 2px solid transparent;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding-left: 7px !important;
+}
+.sev-cell.HIGH { border-left-color: var(--danger); color: var(--danger); }
+.sev-cell.MEDIUM { border-left-color: var(--warn); color: var(--warn); }
+.sev-cell.INFO { border-left-color: var(--line2); color: var(--ink3); }
+
+.link-act {
+  background: transparent;
+  border: none;
+  color: #79aef8;
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0;
+}
+.link-act:hover { text-decoration: underline; }
+
+.empty-state {
+  padding: 28px 18px;
+  color: var(--ink3);
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.clean-panel {
+  padding: 14px 16px;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.clean-head {
+  color: var(--ink2);
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 10px;
+}
+.clean-head strong { color: var(--good); font-weight: 600; }
+.profile-grid {
+  display: grid;
+  grid-template-columns: 150px 1fr;
+  gap: 5px 14px;
+  max-width: 820px;
+}
+.profile-k { color: var(--ink3); }
+.profile-v { color: var(--ink); word-break: break-all; }
+.clean-links {
+  margin-top: 12px;
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.dock {
+  border-top: 1px solid var(--line2);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+.dock-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  height: 27px;
+  padding: 0 8px 0 0;
+  flex-shrink: 0;
+  gap: 8px;
+}
+.dock-tabs { display: flex; align-items: stretch; height: 100%; }
+.dock-tab {
+  background: transparent;
+  border: none;
+  border-right: 1px solid var(--line);
+  color: var(--ink2);
+  padding: 0 10px;
+  font-size: 11px;
+  font-family: var(--sans);
+  cursor: pointer;
+}
+.dock-tab:hover { color: var(--ink); background: var(--hover); }
+.dock-tab.active { color: var(--ink); background: var(--panel); }
+.dock-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+}
+.dock-inp {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11px;
+  height: 20px;
+  padding: 0 6px;
+  outline: none;
+  border-radius: 2px;
+}
+.dock-inp:focus { border-color: var(--accent); }
+.dock-btn {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--ink2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  height: 20px;
+  padding: 0 7px;
+  cursor: pointer;
+  border-radius: 2px;
+}
+.dock-btn:hover:not(:disabled) { color: var(--ink); border-color: var(--line2); background: var(--hover); }
+.dock-btn:disabled { opacity: 0.35; cursor: default; }
+.dock-sel {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--ink2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 2px;
+}
+
+.dock-body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: grid;
+}
+.mem-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  height: 100%;
+  min-height: 0;
+}
+.mem-col {
+  overflow: auto;
+  padding: 6px 10px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+  border-right: 1px solid var(--line);
+}
+.mem-col:last-child { border-right: none; }
+.hex-line { white-space: pre; color: var(--ink2); }
+.hex-addr { color: var(--ink3); cursor: pointer; }
+.hex-addr:hover { color: var(--ink); }
+.hex-asc { color: var(--ink3); }
+.dis-row {
+  display: grid;
+  grid-template-columns: 128px 94px 1fr;
+  gap: 8px;
+  padding: 1px 0;
+  white-space: nowrap;
+}
+.dis-row:hover { background: var(--hover); }
+.dis-va { color: var(--ink3); cursor: pointer; }
+.dis-bytes { color: #5f697d; overflow: hidden; text-overflow: ellipsis; }
+.dis-op { color: var(--ink); overflow: hidden; text-overflow: ellipsis; }
+.dis-jmp { color: #79aef8; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.dis-note { color: var(--good); margin-left: 8px; }
+
+.diff-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  height: 100%;
+  min-height: 0;
+}
+.diff-col {
+  overflow: auto;
+  padding: 8px 10px;
+  border-right: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.diff-col:last-child { border-right: none; }
+.diff-hdr {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink3);
+  margin-bottom: 6px;
+}
+.byte-strip { line-height: 1.7; word-break: break-all; margin-bottom: 8px; }
+.b-eq { color: var(--ink3); margin-right: 4px; }
+.b-chg { color: var(--danger); background: rgba(224,108,117,0.14); padding: 0 2px; margin-right: 4px; }
+.b-orig { color: var(--good); background: rgba(98,184,143,0.12); padding: 0 2px; margin-right: 4px; }
+
+.detail-grid {
+  padding: 8px 12px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  display: grid;
+  grid-template-columns: 140px 1fr;
+  gap: 4px 12px;
+  align-content: start;
+}
+.detail-k { color: var(--ink3); }
+.detail-v { color: var(--ink); word-break: break-all; }
+
+.unpack-wrap {
+  display: grid;
+  grid-template-columns: 350px 1fr;
+  height: 100%;
+  min-height: 0;
+}
+.unpack-form {
+  padding: 10px 12px;
+  border-right: 1px solid var(--line);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.form-sec-title {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink3);
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 4px;
+}
+.field { display: flex; flex-direction: column; gap: 3px; }
+.field label { font-size: 11px; color: var(--ink2); }
+.field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.unpack-out {
+  padding: 10px 12px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.kv-table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
+.kv-table td { padding: 3px 6px; border-bottom: 1px solid var(--line); }
+.kv-table td:first-child { width: 130px; color: var(--ink3); }
+.iat-cols { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin-top: 8px; }
+.iat-box { border: 1px solid var(--line); background: var(--panel); padding: 6px 8px; }
+.iat-box h4 { margin: 0 0 4px 0; font-size: 11px; color: #79aef8; font-weight: 500; }
+.iat-box ul { margin: 0; padding: 0; list-style: none; max-height: 130px; overflow: auto; }
+.iat-box li { color: var(--ink2); font-size: 10.5px; padding: 1px 0; }
+.event-log {
+  border: 1px solid var(--line);
+  background: var(--bg);
+  padding: 6px 8px;
+  margin-bottom: 10px;
+  max-height: 120px;
+  overflow: auto;
+}
+.event-log div { color: var(--ink2); padding: 1px 0; }
+
+.statusbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  padding: 0 10px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--ink3);
+  user-select: none;
+}
+.sb-right { display: flex; gap: 12px; }
+.search-res {
+  padding: 4px 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--ink2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
 </style>
 </head>
 <body>
-<div class="app" id="appRoot">
+<div class="shell">
   <header class="topbar">
-    <div class="brand">
+    <div class="brand-row">
       <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <rect x="3" y="4" width="18" height="6" rx="1.5" stroke="#5b9cf6" stroke-width="1.8"/>
-        <path d="M12 11V20M8.5 16.5L12 20L15.5 16.5" stroke="#eceef2" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="2" y="2" width="20" height="20" rx="2" stroke="#4c8bf5" stroke-width="1.6"/>
+        <path d="M7 8h10M7 12h6M7 16h10" stroke="#d8dde7" stroke-width="1.5" stroke-linecap="square"/>
       </svg>
-      <span>kiwi-dump</span>
-      <span class="brand-tag">v1.1 · PE32+ Forensics</span>
+      <span class="brand-title">kiwi-dump</span>
+      <span class="brand-ver">1.2.0</span>
+      <span class="vsep"></span>
+      <span class="top-target" id="topTarget">No process selected</span>
     </div>
-    <div class="status" id="statusBar">Select a process to inspect memory, threads, inline hooks, and imports.</div>
-    <div class="actions" id="headerActions">
-      <button id="btnRefresh">Refresh</button>
-      <button id="btnPinBase" disabled>Pin Baseline</button>
-      <button id="btnRunDiff" disabled>Diff</button>
-      <button id="btnExportYara" disabled>YARA</button>
-      <button id="btnExportHtml" disabled>HTML</button>
-      <button id="btnExportJson" disabled>JSON</button>
-      <button id="btnDumpPrimary" class="primary" disabled>Dump &amp; IAT</button>
-      <button id="btnQuit" class="quit">Quit</button>
+    <div class="toolbar">
+      <button class="tb-btn" id="btnRefresh" title="Refresh process list and rescan">Refresh</button>
+      <button class="tb-btn" id="btnPin" title="Pin current scan as baseline" disabled>Pin Baseline</button>
+      <button class="tb-btn" id="btnDiff" title="Compare current process against pinned baseline" disabled>Diff</button>
+      <span class="vsep"></span>
+      <button class="tb-btn" id="btnYara" title="Export relocation-safe YARA rule" disabled>YARA</button>
+      <button class="tb-btn" id="btnHtml" title="Export offline HTML report" disabled>HTML</button>
+      <button class="tb-btn" id="btnJson" title="Export raw JSON report" disabled>JSON</button>
+      <span class="vsep"></span>
+      <button class="tb-btn primary" id="btnDumpTop" title="Dump process image and rebuild IAT" disabled>Dump &amp; IAT</button>
+      <button class="tb-btn danger" id="btnQuit" title="Stop local workstation server">Quit</button>
     </div>
   </header>
 
-  <aside class="sidebar" id="sidebar">
-    <div class="side-search">
-      <input id="procSearch" type="search" placeholder="Filter processes or PID... (/)" />
-      <div class="side-meta">
-        <label class="toggle-lbl"><input type="checkbox" id="chkHideProtected" checked /> Hide protected OS</label>
-        <span class="mono" id="procCount">0</span>
-      </div>
-    </div>
-    <div class="proc-list" id="procList"><div class="empty">Loading...</div></div>
-  </aside>
-
-  <section class="workspace">
-    <div class="telemetry">
-      <div class="t-cell"><span class="t-k">Target</span><span class="t-v" id="kTarget">--</span></div>
-      <div class="t-cell"><span class="t-k">Verdict</span><span class="t-v" id="kVerdict">--</span></div>
-      <div class="t-cell"><span class="t-k">Unbacked Exec</span><span class="t-v" id="kUnbacked">0</span></div>
-      <div class="t-cell"><span class="t-k">Inline / IAT Hooks</span><span class="t-v" id="kHooks">0</span></div>
-      <div class="t-cell"><span class="t-k">RWX Pages</span><span class="t-v" id="kRwx">0</span></div>
-      <div class="t-cell"><span class="t-k">Threads</span><span class="t-v" id="kThreads">0</span></div>
-      <div class="t-cell"><span class="t-k">Modules</span><span class="t-v" id="kMods">0</span></div>
-    </div>
-
-    <div class="mit-strip">
-      <div class="mit-group" id="mitBadges">
-        <span>Mitigations:</span>
-        <span class="mit-badge">DEP</span>
-        <span class="mit-badge">ASLR</span>
-        <span class="mit-badge">HighEntropy</span>
-        <span class="mit-badge">CFG</span>
-        <span class="mit-badge">ACG</span>
-        <span class="mit-badge">CIG</span>
-      </div>
-      <span class="mono" id="baselineBadge">Baseline: none</span>
-    </div>
-
-    <div class="mem-strip">
-      <div class="mem-strip-hdr">
-        <span>Executable Virtual Memory Map</span>
-        <div class="legend">
-          <span class="leg-item"><span class="dot" style="background:#3e6cb9"></span>Image R-X</span>
-          <span class="leg-item"><span class="dot" style="background:#e0a24a"></span>Image RWX</span>
-          <span class="leg-item"><span class="dot" style="background:#e55353"></span>Unbacked Exec</span>
+  <div class="body" id="bodyGrid">
+    <aside class="sidebar" id="sidebar">
+      <div class="side-ctrl">
+        <input class="inp" id="procFilter" type="text" placeholder="Filter name or PID... (/)" autocomplete="off" />
+        <div class="side-meta">
+          <label class="chk"><input type="checkbox" id="chkHideOs" checked /> Hide protected OS</label>
+          <span class="mono" id="procCount">0</span>
         </div>
       </div>
-      <svg id="memMapSvg" class="mem-svg" viewBox="0 0 1000 20" preserveAspectRatio="none"></svg>
-    </div>
+      <div class="proc-hdr"><span>Process</span><span>PID</span></div>
+      <div class="proc-list" id="procList"></div>
+    </aside>
 
-    <nav class="tabbar" id="tabs" role="tablist">
-      <div class="tab active" role="tab" tabindex="0" data-tab="findings">Findings <span class="tab-cnt" id="cntFindings">0</span></div>
-      <div class="tab" role="tab" tabindex="0" data-tab="diffs">Hook Diffs <span class="tab-cnt" id="cntDiffs">0</span></div>
-      <div class="tab" role="tab" tabindex="0" data-tab="threads">Threads <span class="tab-cnt" id="cntThreads">0</span></div>
-      <div class="tab" role="tab" tabindex="0" data-tab="modules">Modules <span class="tab-cnt" id="cntMods">0</span></div>
-      <div class="tab" role="tab" tabindex="0" data-tab="regions">Memory <span class="tab-cnt" id="cntRegs">0</span></div>
-      <div class="tab" role="tab" tabindex="0" data-tab="dump">Unpack &amp; IAT</div>
-      <div class="tab" role="tab" tabindex="0" data-tab="hex">Hex + Disasm</div>
-      <div class="tab" role="tab" tabindex="0" data-tab="trace" id="tabTrace">Trace .exe</div>
-      <div class="tab" role="tab" tabindex="0" data-tab="diff" id="tabDiff">Baseline Diff</div>
-    </nav>
-
-    <div class="content">
-      <div class="panel active" id="panelFindings"><div class="empty">Select a user-mode process from the sidebar to scan.</div></div>
-      <div class="panel" id="panelDiffs"><div class="empty">No inline code modifications or IAT detours detected.</div></div>
-      <div class="panel" id="panelThreads"><div class="empty">No thread snapshot loaded.</div></div>
-      <div class="panel" id="panelModules">
-        <div class="toolbar-row">
-          <input id="modFilter" type="search" placeholder="Filter modules by name or path..." style="max-width:300px" />
-          <span class="muted mono" id="modFilterCount"></span>
-        </div>
-        <div id="modulesTable"></div>
-      </div>
-      <div class="panel" id="panelRegions">
-        <div class="toolbar-row">
-          <button class="pill-btn active" data-rfilter="all">All</button>
-          <button class="pill-btn" data-rfilter="exec">Exec</button>
-          <button class="pill-btn" data-rfilter="rwx">RWX</button>
-          <button class="pill-btn" data-rfilter="unbacked">Unbacked</button>
-          <button class="pill-btn" data-rfilter="private">Private</button>
-          <input id="regSearch" type="search" placeholder="Filter by address or module..." style="max-width:240px" />
-          <span class="muted mono" id="regFilterCount"></span>
-        </div>
-        <div id="regionsTable"></div>
+    <div class="workspace" id="workspace">
+      <div class="ctx-bar" id="ctxBar">
+        <div class="ctx-left" id="ctxLeft"><span class="muted">Select a target process to scan memory, hooks, modules, and threads.</span></div>
+        <div class="ctx-right" id="ctxRight"></div>
       </div>
 
-      <div class="panel" id="panelDump">
-        <div class="toolbar-row">
-          <input id="dumpOep" type="text" placeholder="Optional OEP RVA (0x1000)" style="width:170px;font-family:var(--mono)" />
-          <label class="toggle-lbl"><input type="checkbox" id="chkDumpIat" checked /> Rebuild .kiwiiat</label>
-          <label class="toggle-lbl"><input type="checkbox" id="chkDumpCompact" /> Compact align</label>
-          <button id="btnDumpRun" class="primary">Dump Primary</button>
-          <button id="btnDownloadPe" style="display:none">Download Rebuilt .exe</button>
-        </div>
-        <div class="muted" id="dumpMeta" style="margin-bottom:10px">Dump any loaded image or unbacked PE to rebuild its .kiwiiat import table and verify with pe-lens.</div>
-        <div id="dumpBody"></div>
-      </div>
-
-      <div class="panel" id="panelHex">
-        <div class="toolbar-row">
-          <button id="btnHexBack" disabled title="Alt+Left">&larr;</button>
-          <button id="btnHexFwd" disabled title="Alt+Right">&rarr;</button>
-          <input id="hexAddr" type="text" placeholder="0x00007ff600000000" style="width:185px;font-family:var(--mono)" />
-          <select id="hexLen" style="width:92px">
-            <option value="256">256 B</option>
-            <option value="512" selected>512 B</option>
-            <option value="2048">2 KB</option>
-            <option value="4096">4 KB</option>
-          </select>
-          <button id="btnHexPrev">-Page</button>
-          <button id="btnHexNext">+Page</button>
-          <button id="btnPeekHex" class="primary">Inspect</button>
-          <input id="memSearchQ" type="text" placeholder="Search 64 KB..." style="width:155px;font-family:var(--mono)" />
-          <select id="memSearchMode" style="width:84px">
-            <option value="ascii">ASCII</option>
-            <option value="utf16">UTF-16</option>
-            <option value="hex">Hex</option>
-          </select>
-          <button id="btnMemSearch">Find</button>
-        </div>
-        <div id="memSearchHits" class="hits-bar"></div>
-        <div class="split-view">
-          <div>
-            <div class="diff-lbl">Hex / ASCII</div>
-            <div class="code-pane" id="hexView">Select a region or enter a virtual address.</div>
+      <section class="main-pane">
+        <div class="tabbar">
+          <div class="tabs" id="mainTabs">
+            <button class="tab active" data-tab="findings">Findings <span class="tab-cnt" id="cntFindings">0</span></button>
+            <button class="tab" data-tab="hooks">Hooks <span class="tab-cnt" id="cntHooks">0</span></button>
+            <button class="tab" data-tab="memory">Memory <span class="tab-cnt" id="cntMemory">0</span></button>
+            <button class="tab" data-tab="modules">Modules <span class="tab-cnt" id="cntModules">0</span></button>
+            <button class="tab" data-tab="threads">Threads <span class="tab-cnt" id="cntThreads">0</span></button>
+            <button class="tab" data-tab="unpack">Trace &amp; Unpack</button>
+            <button class="tab" data-tab="diff">Baseline Diff</button>
           </div>
-          <div>
-            <div class="diff-lbl">x86_64 Disassembly (click branch targets to navigate)</div>
-            <div class="code-pane" id="disasmView">Disassembly appears here.</div>
+          <div class="tab-tools" id="tabTools"></div>
+        </div>
+
+        <div class="pane-scroll" id="viewFindings">
+          <table class="grid">
+            <thead>
+              <tr>
+                <th style="width:70px">Sev</th>
+                <th style="width:205px">Kind</th>
+                <th style="width:142px">Address</th>
+                <th style="width:74px;text-align:right">Size</th>
+                <th style="width:135px">Module / RT</th>
+                <th>Summary</th>
+                <th style="width:68px">Action</th>
+              </tr>
+            </thead>
+            <tbody id="tbFindings"></tbody>
+          </table>
+          <div class="empty-state hidden" id="emptyFindings"></div>
+        </div>
+
+        <div class="pane-scroll hidden" id="viewHooks">
+          <table class="grid">
+            <thead>
+              <tr>
+                <th style="width:92px">Class</th>
+                <th style="width:130px">Module</th>
+                <th style="width:86px">RVA</th>
+                <th style="width:150px">Symbol / Sec</th>
+                <th style="width:46px;text-align:right">Len</th>
+                <th style="width:185px">Detour Target</th>
+                <th>Live Instruction</th>
+              </tr>
+            </thead>
+            <tbody id="tbHooks"></tbody>
+          </table>
+          <div class="empty-state hidden" id="emptyHooks"></div>
+        </div>
+
+        <div class="pane-scroll hidden" id="viewMemory">
+          <table class="grid">
+            <thead>
+              <tr>
+                <th style="width:144px">Base</th>
+                <th style="width:88px;text-align:right">Size</th>
+                <th style="width:64px">Prot</th>
+                <th style="width:76px">Type</th>
+                <th style="width:220px">Mapped Module</th>
+                <th>Classification</th>
+              </tr>
+            </thead>
+            <tbody id="tbMemory"></tbody>
+          </table>
+        </div>
+
+        <div class="pane-scroll hidden" id="viewModules">
+          <table class="grid">
+            <thead>
+              <tr>
+                <th style="width:190px">Module</th>
+                <th style="width:144px">Base</th>
+                <th style="width:80px;text-align:right">Size</th>
+                <th style="width:62px">Sig</th>
+                <th>Path</th>
+                <th style="width:64px">Action</th>
+              </tr>
+            </thead>
+            <tbody id="tbModules"></tbody>
+          </table>
+        </div>
+
+        <div class="pane-scroll hidden" id="viewThreads">
+          <table class="grid">
+            <thead>
+              <tr>
+                <th style="width:68px">TID</th>
+                <th style="width:144px">Start Address</th>
+                <th style="width:210px">Start Symbol</th>
+                <th style="width:144px">Current RIP</th>
+                <th style="width:210px">RIP Symbol</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="tbThreads"></tbody>
+          </table>
+        </div>
+
+        <div class="pane-scroll hidden" id="viewUnpack">
+          <div class="unpack-wrap">
+            <div class="unpack-form">
+              <div class="form-sec-title">Live Dump Active PID</div>
+              <div class="field-row">
+                <div class="field">
+                  <label>Base override (hex)</label>
+                  <input class="inp" id="dumpBase" placeholder="auto primary" />
+                </div>
+                <div class="field">
+                  <label>OEP RVA override</label>
+                  <input class="inp" id="dumpOep" placeholder="auto header" />
+                </div>
+              </div>
+              <div style="display:flex;gap:12px">
+                <label class="chk"><input type="checkbox" id="chkDumpIat" checked /> Rebuild .kiwiiat</label>
+                <label class="chk"><input type="checkbox" id="chkDumpCompact" /> Compact unmap</label>
+              </div>
+              <button class="tb-btn primary" id="btnRunDump" style="justify-content:center">Dump Active Process</button>
+
+              <div class="form-sec-title" style="margin-top:8px">Controlled Auto-OEP Trace (.exe)</div>
+              <div class="field">
+                <label>Local PE32+ executable path</label>
+                <input class="inp" id="tracePath" placeholder="C:\samples\packed.exe" />
+              </div>
+              <div class="field">
+                <label>Command-line arguments (optional)</label>
+                <input class="inp" id="traceArgs" placeholder="--flag value" />
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label>Break mode</label>
+                  <select class="inp" id="traceMode">
+                    <option value="oep">Auto-OEP (PAGE_GUARD)</option>
+                    <option value="ep">EntryPoint (INT3)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Explicit OEP RVA</label>
+                  <input class="inp" id="traceOep" placeholder="0x1000 (optional)" />
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label>Timeout (ms)</label>
+                  <input class="inp" id="traceTimeout" value="8000" />
+                </div>
+                <div class="field" style="justify-content:flex-end">
+                  <label class="chk"><input type="checkbox" id="chkTraceIat" checked /> Rebuild IAT</label>
+                  <label class="chk"><input type="checkbox" id="chkTraceCompact" /> Compact</label>
+                </div>
+              </div>
+              <button class="tb-btn primary" id="btnRunTrace" style="justify-content:center">Launch Debug Trace &amp; Unpack</button>
+            </div>
+            <div class="unpack-out" id="unpackOut">
+              <div class="muted">Run a live dump on the selected PID or trace a packed executable to inspect reconstructed headers, trace events, .kiwiiat imports, and pe-lens validation.</div>
+            </div>
           </div>
         </div>
-      </div>
 
-      <div class="panel" id="panelTrace">
-        <div class="toolbar-row">
-          <input id="tracePath" type="text" placeholder="C:\path\to\packed_sample.exe" style="flex:1;min-width:240px;font-family:var(--mono)" />
-          <select id="traceMode" style="width:160px">
-            <option value="oep">Auto-OEP (PAGE_GUARD)</option>
-            <option value="ep">EntryPoint (INT3)</option>
-          </select>
-          <input id="traceOep" type="text" placeholder="Optional OEP RVA" style="width:140px;font-family:var(--mono)" />
-          <input id="traceTimeout" type="number" value="8000" min="1000" max="60000" step="1000" style="width:86px;font-family:var(--mono)" title="Timeout (ms)" />
-          <label class="toggle-lbl"><input type="checkbox" id="chkTraceCompact" /> Compact</label>
-          <button id="btnRunTrace" class="primary">Launch &amp; Unpack</button>
+        <div class="pane-scroll hidden" id="viewDiff">
+          <div id="diffBody" class="empty-state">Pin a baseline scan using "Pin Baseline", then click "Diff" to compare new executable allocations, protection escalations, hooks, and threads.</div>
         </div>
-        <div id="traceBody"><div class="empty">Runs the target under DEBUG_ONLY_THIS_PROCESS, traps VirtualProtect/VirtualAlloc + PAGE_GUARD OEP, rebuilds .kiwiiat, and terminates the child.</div></div>
-      </div>
+      </section>
 
-      <div class="panel" id="panelDiff">
-        <div id="diffBody"><div class="empty">Pin a baseline scan and click Diff to compare new executable regions, protection escalations, modules, threads, and hooks.</div></div>
-      </div>
+      <section class="dock" id="dockPane">
+        <div class="dock-bar">
+          <div class="dock-tabs">
+            <button class="dock-tab active" data-dock="mem">Disasm &amp; Hex</button>
+            <button class="dock-tab" data-dock="hookdiff">Hook Diff</button>
+            <button class="dock-tab" data-dock="detail">Selection Info</button>
+          </div>
+          <div class="dock-tools" id="dockMemTools">
+            <button class="dock-btn" id="btnNavBack" disabled title="Alt+Left">&#8592;</button>
+            <button class="dock-btn" id="btnNavFwd" disabled title="Alt+Right">&#8594;</button>
+            <input class="dock-inp" id="memAddr" style="width:142px" placeholder="0x00007ff..." />
+            <select class="dock-sel" id="memLen">
+              <option value="256">256 B</option>
+              <option value="512" selected>512 B</option>
+              <option value="1024">1 KB</option>
+              <option value="4096">4 KB</option>
+            </select>
+            <button class="dock-btn" id="btnMemGo">Read</button>
+            <button class="dock-btn" id="btnPagePrev">-4K</button>
+            <button class="dock-btn" id="btnPageNext">+4K</button>
+            <span class="vsep"></span>
+            <input class="dock-inp" id="memFind" style="width:126px" placeholder="Hex or text..." />
+            <button class="dock-btn" id="btnMemFind">Find</button>
+            <button class="dock-btn" id="btnDockToggle" title="Collapse/expand inspector">_</button>
+          </div>
+        </div>
+        <div class="search-res hidden" id="searchBar"></div>
+        <div class="dock-body" id="dockMemView">
+          <div class="mem-split">
+            <div class="mem-col" id="hexPane"><span class="muted">Click any finding, region, module, or thread row to inspect live memory.</span></div>
+            <div class="mem-col" id="disPane"><span class="muted">Symbol-annotated x86_64 disassembly appears here. Click branch targets to follow.</span></div>
+          </div>
+        </div>
+        <div class="dock-body hidden" id="dockDiffView">
+          <div class="diff-split" id="hookDiffSplit">
+            <div class="diff-col"><span class="muted">Select a hook row to compare on-disk vs live bytes and x86_64 instructions.</span></div>
+            <div class="diff-col"></div>
+          </div>
+        </div>
+        <div class="dock-body hidden" id="dockDetailView">
+          <div class="detail-grid" id="detailGrid">
+            <div class="detail-k">Selection</div><div class="detail-v muted">Nothing selected</div>
+          </div>
+        </div>
+      </section>
     </div>
-  </section>
+  </div>
+
+  <footer class="statusbar">
+    <span id="sbLeft">Ready</span>
+    <div class="sb-right">
+      <span id="sbStats">No active scan</span>
+      <span>/ Filter &middot; Alt+Left/Right Nav</span>
+    </div>
+  </footer>
 </div>
 
 <script>
@@ -406,676 +942,888 @@ const CSRF = "__KIWI_CSRF__";
 const OFFLINE = __KIWI_OFFLINE__;
 const INITIAL_REPORT = __KIWI_INITIAL_REPORT__;
 
-let processes = [];
-let currentReport = INITIAL_REPORT;
-let selectedPid = INITIAL_REPORT ? INITIAL_REPORT.pid : null;
-let lastArtifactId = null;
-let regFilterMode = "all";
-let scanSeq = 0;
-let activeScanAbort = null;
-let hexHistory = [];
-let hexHistIdx = -1;
-
 const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const hex64 = (n) => "0x" + BigInt(n).toString(16).padStart(16, "0");
-const hex32 = (n) => "0x" + (Number(n) >>> 0).toString(16).padStart(8, "0");
+let allProcesses = [];
+let currentReport = null;
+let activeTab = "findings";
+let activeDock = "mem";
+let showRuntimeNoise = false;
+let memExecOnly = true;
+let memFilterText = "";
+let modFilterText = "";
+let modUnsignedOnly = false;
+let baselineInfo = null;
+let navHistory = [];
+let navIdx = -1;
+let scanAbort = null;
+let selectedRowEl = null;
 
-function setStatus(msg) { $("statusBar").textContent = msg; }
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+function hex64(v) { return "0x" + BigInt(v || 0).toString(16).padStart(16, "0"); }
+function hex32(v) { return "0x" + ((v || 0) >>> 0).toString(16).padStart(8, "0"); }
+function fmtSz(b) {
+  if (!b) return "0 B";
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + " MB";
+  if (b >= 1024) return Math.round(b / 1024) + " KB";
+  return b + " B";
+}
+function setStatus(msg) { $("sbLeft").textContent = msg; }
 
-function copyAddr(txt) {
-  if (navigator.clipboard) {
-    navigator.clipboard.writeText(txt).then(() => setStatus(`Copied ${txt}`)).catch(() => {});
-  }
+function markSelected(tr) {
+  if (selectedRowEl) selectedRowEl.classList.remove("sel-row");
+  selectedRowEl = tr;
+  if (tr) tr.classList.add("sel-row");
 }
 
 function switchTab(name) {
-  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === name));
-  document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
-  const map = {
-    findings: "panelFindings", diffs: "panelDiffs", threads: "panelThreads",
-    modules: "panelModules", regions: "panelRegions", dump: "panelDump",
-    hex: "panelHex", trace: "panelTrace", diff: "panelDiff"
-  };
-  if (map[name]) $(map[name]).classList.add("active");
+  activeTab = name;
+  document.querySelectorAll("#mainTabs .tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === name);
+  });
+  ["findings", "hooks", "memory", "modules", "threads", "unpack", "diff"].forEach((t) => {
+    $("view" + t.charAt(0).toUpperCase() + t.slice(1)).classList.toggle("hidden", t !== name);
+  });
+  renderTabTools();
 }
 
-document.querySelectorAll(".tab").forEach(tab => {
-  tab.addEventListener("click", () => switchTab(tab.dataset.tab));
-  tab.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); switchTab(tab.dataset.tab); } });
-});
+function switchDock(name) {
+  activeDock = name;
+  $("workspace").classList.remove("dock-collapsed");
+  document.querySelectorAll(".dock-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.dock === name);
+  });
+  $("dockMemView").classList.toggle("hidden", name !== "mem");
+  $("dockDiffView").classList.toggle("hidden", name !== "hookdiff");
+  $("dockDetailView").classList.toggle("hidden", name !== "detail");
+}
+
+function renderTabTools() {
+  const box = $("tabTools");
+  if (!currentReport) { box.innerHTML = ""; return; }
+  const noise = currentReport.summary.runtime_noise || 0;
+  if (activeTab === "findings" || activeTab === "hooks") {
+    box.innerHTML = `<label class="chk"><input type="checkbox" id="chkNoise" ${showRuntimeNoise ? "checked" : ""} /> Show runtime/JIT info (${noise})</label>`;
+    $("chkNoise").onchange = (e) => {
+      showRuntimeNoise = e.target.checked;
+      renderFindings();
+      renderHooks();
+    };
+  } else if (activeTab === "memory") {
+    box.innerHTML = `
+      <label class="chk"><input type="checkbox" id="chkExecOnly" ${memExecOnly ? "checked" : ""} /> Executable only</label>
+      <input class="mini-inp" id="inpMemFilter" value="${esc(memFilterText)}" placeholder="Filter module/prot/addr..." />
+    `;
+    $("chkExecOnly").onchange = (e) => { memExecOnly = e.target.checked; renderMemory(); };
+    $("inpMemFilter").oninput = (e) => { memFilterText = e.target.value.trim().toLowerCase(); renderMemory(); };
+  } else if (activeTab === "modules") {
+    box.innerHTML = `
+      <label class="chk"><input type="checkbox" id="chkUnsigned" ${modUnsignedOnly ? "checked" : ""} /> Unsigned only</label>
+      <input class="mini-inp" id="inpModFilter" value="${esc(modFilterText)}" placeholder="Filter module or path..." />
+    `;
+    $("chkUnsigned").onchange = (e) => { modUnsignedOnly = e.target.checked; renderModules(); };
+    $("inpModFilter").oninput = (e) => { modFilterText = e.target.value.trim().toLowerCase(); renderModules(); };
+  } else {
+    box.innerHTML = "";
+  }
+}
 
 async function loadProcesses() {
-  if (OFFLINE) {
-    $("sidebar").style.display = "none";
-    $("appRoot").style.gridTemplateColumns = "1fr";
-    $("headerActions").style.display = "none";
-    $("tabTrace").style.display = "none";
-    $("tabDiff").style.display = "none";
-    return;
-  }
-  setStatus("Enumerating running processes...");
+  if (OFFLINE) return;
   try {
     const res = await fetch("/api/processes");
-    processes = await res.json();
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    allProcesses = await res.json();
     renderProcessList();
-    const visible = processes.filter(p => !p.protected).length;
-    setStatus(`Ready. ${visible} inspectable user processes (${processes.length - visible} protected OS processes blocked).`);
+    setStatus("Ready (" + allProcesses.filter((p) => !p.protected).length + " inspectable processes)");
   } catch (e) {
-    setStatus(`Process enumeration failed: ${e.message}`);
+    setStatus("Process list error: " + e.message);
   }
 }
 
 function renderProcessList() {
-  const q = $("procSearch").value.trim().toLowerCase();
-  const hideProt = $("chkHideProtected").checked;
-  const filtered = processes.filter(p => {
-    if (hideProt && p.protected) return false;
-    return !q || p.name.toLowerCase().includes(q) || String(p.pid).includes(q);
+  const q = $("procFilter").value.trim().toLowerCase();
+  const hideOs = $("chkHideOs").checked;
+  const list = allProcesses.filter((p) => {
+    if (hideOs && p.protected) return false;
+    if (!q) return true;
+    return p.name.toLowerCase().includes(q) || String(p.pid).includes(q);
   });
-  $("procCount").textContent = `${filtered.length}`;
-  if (!filtered.length) {
-    $("procList").innerHTML = '<div class="empty">No matching processes.</div>';
-    return;
+  $("procCount").textContent = String(list.length);
+  const el = $("procList");
+  el.innerHTML = "";
+  let activeEl = null;
+  for (const p of list) {
+    const row = document.createElement("div");
+    const isAct = currentReport && currentReport.pid === p.pid;
+    row.className = "proc-row" + (p.protected ? " locked" : "") + (isAct ? " active" : "");
+    row.title = p.protected ? (p.protected_reason || "Protected OS process") : (p.path || p.name);
+    row.innerHTML = `<span class="proc-name">${esc(p.name)}</span><span class="proc-pid">${p.pid}</span>`;
+    if (!p.protected) row.onclick = () => scanPid(p.pid);
+    el.appendChild(row);
+    if (isAct) activeEl = row;
   }
-  $("procList").innerHTML = filtered.map(p => `
-    <div class="proc-row ${p.pid === selectedPid ? "active" : ""} ${p.protected ? "protected" : ""}"
-         tabindex="${p.protected ? -1 : 0}" data-pid="${p.pid}" data-prot="${p.protected ? "1" : "0"}"
-         title="${esc(p.protected ? p.protected_reason : (p.path || p.name))}">
-      <span class="proc-name">${esc(p.name)}</span>
-      <span class="proc-pid">${p.protected ? "OS" : p.pid}</span>
-    </div>
-  `).join("");
-  document.querySelectorAll(".proc-row").forEach(el => {
-    const pick = () => { if (el.dataset.prot !== "1") scanPid(Number(el.dataset.pid)); };
-    el.addEventListener("click", pick);
-    el.addEventListener("keydown", (e) => { if (e.key === "Enter") pick(); });
-  });
-  const activeEl = document.querySelector(".proc-row.active");
   if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
 }
 
 async function scanPid(pid) {
-  selectedPid = pid;
-  renderProcessList();
-  if (activeScanAbort) activeScanAbort.abort();
-  activeScanAbort = new AbortController();
-  const mySeq = ++scanSeq;
-  setStatus(`Scanning PID ${pid}...`);
+  if (OFFLINE) return;
+  if (scanAbort) scanAbort.abort();
+  scanAbort = new AbortController();
+  const t0 = performance.now();
+  setStatus("Scanning PID " + pid + "...");
   try {
-    const res = await fetch(`/api/scan?pid=${pid}`, {
+    const res = await fetch("/api/scan?pid=" + pid, {
       method: "POST",
       headers: { "X-Kiwi-Dump-Token": CSRF },
-      signal: activeScanAbort.signal
+      signal: scanAbort.signal
     });
     const data = await res.json();
-    if (mySeq !== scanSeq) return;
     if (!res.ok) {
-      setStatus(`Scan failed: ${data.error || res.status}`);
+      setStatus("Scan failed: " + (data.error || ("HTTP " + res.status)));
       return;
     }
-    currentReport = data;
-    renderReport(data);
-    setStatus(`Scanned ${data.process_name} (PID ${data.pid}, ${data.arch}): ${data.summary.verdict} (${data.summary.risk_score}/100)`);
+    const ms = Math.round(performance.now() - t0);
+    applyReport(data);
+    setStatus("Scanned " + data.process_name + " (" + data.pid + ") in " + ms + " ms");
   } catch (e) {
-    if (e.name !== "AbortError") setStatus(`Scan error: ${e.message}`);
+    if (e.name !== "AbortError") setStatus("Scan error: " + e.message);
   }
 }
 
-function renderMitigations(m) {
-  const items = [
+function applyReport(rep) {
+  currentReport = rep;
+  renderProcessList();
+
+  const s = rep.summary;
+  const rt = (rep.runtime_tags && rep.runtime_tags.length) ? rep.runtime_tags.join("/") : "Native";
+  $("topTarget").textContent = `${rep.process_name} [${rep.pid}]  ·  ${rep.arch}  ·  ${rt}`;
+
+  const enableLive = !OFFLINE;
+  ["btnPin", "btnYara", "btnHtml", "btnJson", "btnDumpTop"].forEach((id) => {
+    $(id).disabled = !enableLive;
+  });
+  $("btnDiff").disabled = !enableLive || !baselineInfo;
+
+  const dotCls = s.risk_score >= 60 ? "susp" : (s.risk_score >= 25 ? "review" : "clean");
+  const verdCls = s.risk_score >= 60 ? "danger" : (s.risk_score >= 25 ? "warn" : "good");
+  const actionableCount = (rep.anomalies || []).filter((a) => a.severity !== "INFO").length;
+  const hookTotal = (s.inline_hooks || 0) + (s.iat_hooks || 0);
+
+  $("ctxLeft").innerHTML = `
+    <span class="dot ${dotCls}"></span>
+    <span class="kv ${verdCls}"><b>${esc(s.verdict)} ${s.risk_score}/100</b></span>
+    <span class="kv">Runtime: <b>${esc(rt)}</b></span>
+    <span class="kv ${actionableCount > 0 ? "danger" : ""}">Alerts: <b>${actionableCount}</b></span>
+    <span class="kv ${hookTotal > 0 ? "danger" : ""}">Hooks: <b>${s.inline_hooks}/${s.iat_hooks}</b></span>
+    <span class="kv ${s.suspicious_threads > 0 ? "danger" : ""}">Susp Thr: <b>${s.suspicious_threads}</b></span>
+    <span class="kv">Runtime Info: <b>${s.runtime_noise || 0}</b></span>
+  `;
+
+  const m = rep.mitigations || {};
+  const flags = [
     ["DEP", m.dep_enabled],
     ["ASLR", m.aslr_bottom_up],
-    ["HighEntropy", m.aslr_high_entropy],
+    ["HighEnt", m.aslr_high_entropy],
     ["CFG", m.cfg_enabled],
     ["ACG", m.acg_prohibit_dynamic_code],
     ["CIG", m.cig_ms_signed_only],
   ];
-  $("mitBadges").innerHTML = "<span>Mitigations:</span>" + items.map(([k, v]) =>
-    `<span class="mit-badge ${v ? "on" : "off"}">${k}: ${v ? "ON" : "OFF"}</span>`
-  ).join("");
+  $("ctxRight").innerHTML = `<span class="muted">MITIG</span> ` + flags
+    .map(([k, on]) => `<span class="mit-tok ${on ? "on" : ""}">${k}:${on ? "1" : "0"}</span>`)
+    .join(" ");
+
+  $("cntFindings").textContent = String(actionableCount);
+  $("cntFindings").className = "tab-cnt" + (actionableCount > 0 ? " alert" : "");
+  $("cntHooks").textContent = String(hookTotal);
+  $("cntHooks").className = "tab-cnt" + (hookTotal > 0 ? " alert" : "");
+  $("cntMemory").textContent = String((rep.regions || []).length);
+  $("cntModules").textContent = String((rep.modules || []).length);
+  $("cntThreads").textContent = String((rep.threads || []).length);
+  $("sbStats").textContent = `Regions: ${s.total_regions} (${s.executable_regions} exec, ${s.rwx_regions} RWX)  |  Modules: ${rep.modules.length}  |  Threads: ${rep.threads.length}`;
+
+  renderTabTools();
+  renderFindings();
+  renderHooks();
+  renderMemory();
+  renderModules();
+  renderThreads();
+
+  if (!OFFLINE && rep.modules && rep.modules.length) {
+    const firstAnom = (rep.anomalies || []).find((a) => a.severity !== "INFO");
+    const targetAddr = firstAnom ? firstAnom.address : (rep.modules[0].entry_point || rep.modules[0].base);
+    if (targetAddr) loadMemory(hex64(targetAddr), true);
+  }
 }
 
-function highlightByteDiff(hexA, hexB, side) {
-  const a = String(hexA || "").trim().split(/\s+/).filter(Boolean);
-  const b = String(hexB || "").trim().split(/\s+/).filter(Boolean);
-  const src = side === "a" ? a : b;
-  const other = side === "a" ? b : a;
-  const cls = side === "a" ? "b-del" : "b-add";
-  return src.map((byte, i) =>
-    byte !== other[i] ? `<span class="${cls}">${esc(byte)}</span>` : `<span class="b-same">${esc(byte)}</span>`
-  ).join(" ");
-}
-
-function renderReport(r) {
-  if (!OFFLINE) {
-    ["btnDumpPrimary", "btnPinBase", "btnExportYara", "btnExportHtml", "btnExportJson"].forEach(id => $(id).disabled = false);
-  }
-  const s = r.summary;
-  $("kTarget").textContent = `${r.process_name} (${r.pid})`;
-  $("kVerdict").textContent = `${s.verdict} ${s.risk_score}/100`;
-  $("kVerdict").className = "t-v " + (s.risk_score >= 60 ? "danger" : s.risk_score >= 25 ? "warn" : "good");
-  $("kUnbacked").textContent = s.unbacked_exec_regions;
-  $("kUnbacked").className = "t-v " + (s.unbacked_exec_regions > 0 ? "danger" : "good");
-  $("kHooks").textContent = `${s.inline_hooks} / ${s.iat_hooks}`;
-  $("kHooks").className = "t-v " + ((s.inline_hooks + s.iat_hooks) > 0 ? "danger" : "good");
-  $("kRwx").textContent = s.rwx_regions;
-  $("kRwx").className = "t-v " + (s.rwx_regions > 0 ? "warn" : "");
-  $("kThreads").textContent = `${(r.threads || []).length}${s.suspicious_threads ? ` (${s.suspicious_threads}!)` : ""}`;
-  $("kThreads").className = "t-v " + (s.suspicious_threads > 0 ? "danger" : "");
-  $("kMods").textContent = r.modules.length;
-
-  renderMitigations(r.mitigations || {});
-
-  $("cntFindings").textContent = r.anomalies.length;
-  $("cntDiffs").textContent = r.hook_diffs.length + (r.iat_hooks || []).length;
-  $("cntThreads").textContent = (r.threads || []).length;
-  $("cntMods").textContent = r.modules.length;
-  $("cntRegs").textContent = r.regions.length;
-
-  renderMemMapSvg(r.regions);
-
-  if (r.anomalies.length) {
-    $("panelFindings").innerHTML = `<table><thead><tr><th>Sev</th><th>Type</th><th>Address</th><th>Detail</th><th></th></tr></thead><tbody>` +
-      r.anomalies.map(a => {
-        const canDump = !OFFLINE && (a.kind === "UNBACKED_PE_IMAGE" || a.kind === "STAGED_UNBACKED_PE");
-        const dis = (a.disasm_preview || []).slice(0, 3).map(esc).join(" ; ");
-        const iocs = (a.ioc_strings || []).slice(0, 4).map(st => `<span class="ioc-chip">${esc(st)}</span>`).join("");
-        const addr = hex64(a.address);
-        return `<tr>
-          <td><span class="tag ${esc(a.severity)}">${esc(a.severity)}</span></td>
-          <td class="mono">${esc(a.kind)}</td>
-          <td class="mono copyable" onclick="copyAddr('${addr}')">${addr}</td>
-          <td>
-            <div>${esc(a.summary)}</div>
-            <div class="muted">${esc(a.details)}</div>
-            ${dis ? `<div class="disasm-mini">${dis}</div>` : ""}
-            ${iocs ? `<div class="ioc-row">${iocs}</div>` : ""}
-          </td>
-          <td style="white-space:nowrap;text-align:right">
-            ${!OFFLINE ? `<button class="ghost" onclick="peekHex('${addr}')">Hex</button>` : ""}
-            ${canDump ? `<button class="ghost" onclick="dumpImage('${addr}')">Dump</button>` : ""}
-          </td>
-        </tr>`;
-      }).join("") + `</tbody></table>`;
-  } else {
-    $("panelFindings").innerHTML = '<div class="empty">No unbacked executable regions, inline hooks, suspicious threads, or IAT detours detected.</div>';
-  }
-
-  let diffsHtml = "";
-  if (r.hook_diffs.length) {
-    diffsHtml += r.hook_diffs.map(d => {
-      const va = hex64(d.va);
-      return `<div class="diff-box">
-        <div class="diff-hdr">
-          <span>${esc(d.module)} · ${esc(d.section)} · RVA ${hex32(d.rva)} ${d.export_hint ? `(${esc(d.export_hint)})` : ""}</span>
-          <span>${d.length} B @ <span class="copyable" onclick="copyAddr('${va}')">${va}</span> ${!OFFLINE ? `<button class="ghost" onclick="peekHex('${va}')">Peek Live</button>` : ""}</span>
-        </div>
-        <div class="diff-cols">
-          <div class="diff-col">
-            <div class="diff-lbl">On-Disk (relocation-normalized)</div>
-            <div style="margin-bottom:6px;word-break:break-all">${highlightByteDiff(d.disk_hex, d.live_hex, "a")}</div>
-            <div>${(d.disk_disasm || []).map(esc).join("<br>")}</div>
-          </div>
-          <div class="diff-col">
-            <div class="diff-lbl">Live Memory</div>
-            <div style="margin-bottom:6px;word-break:break-all">${highlightByteDiff(d.disk_hex, d.live_hex, "b")}</div>
-            <div>${(d.live_disasm || []).map(esc).join("<br>")}</div>
-          </div>
-        </div>
-      </div>`;
-    }).join("");
-  }
-  if ((r.iat_hooks || []).length) {
-    diffsHtml += `<div class="section-title">IAT Detours (${r.iat_hooks.length})</div>
-      <table><thead><tr><th>Module</th><th>Thunk RVA</th><th>Expected API</th><th>Actual Target</th><th>Owner</th><th></th></tr></thead><tbody>` +
-      r.iat_hooks.map(h => {
-        const va = hex64(h.actual_va);
-        return `<tr>
-          <td class="mono">${esc(h.module)}</td>
-          <td class="mono">${hex32(h.thunk_rva)}</td>
-          <td class="mono">${esc(h.expected_dll)}!${esc(h.expected_api)}</td>
-          <td class="mono copyable" onclick="copyAddr('${va}')">${va}</td>
-          <td><span class="tag HIGH">${esc(h.actual_owner)}</span></td>
-          <td style="text-align:right">${!OFFLINE ? `<button class="ghost" onclick="peekHex('${va}')">Hex</button>` : ""}</td>
-        </tr>`;
-      }).join("") + `</tbody></table>`;
-  }
-  $("panelDiffs").innerHTML = diffsHtml || '<div class="empty">No inline code modifications or IAT detours detected.</div>';
-
-  const threads = r.threads || [];
-  if (threads.length) {
-    $("panelThreads").innerHTML = `<table><thead><tr><th>TID</th><th>Start VA</th><th>Current RIP</th><th>Owner / Symbol</th><th>Status</th><th></th></tr></thead><tbody>` +
-      threads.map(t => {
-        const sva = hex64(t.start_address);
-        const rva = t.current_rip != null ? hex64(t.current_rip) : "--";
-        return `<tr>
-          <td class="mono">${t.tid}</td>
-          <td class="mono copyable" onclick="copyAddr('${sva}')">${sva}</td>
-          <td class="mono">${rva}</td>
-          <td class="mono">${esc(t.start_symbol || t.owner_module || "(unbacked)")}</td>
-          <td>${t.suspicious ? `<span class="tag HIGH">FLAGGED</span> <span class="muted">${esc(t.reason || "")}</span>` : `<span class="tag CLEAN">OK</span>`}</td>
-          <td style="text-align:right">${!OFFLINE && t.start_address ? `<button class="ghost" onclick="peekHex('${sva}')">Hex</button>` : ""}</td>
-        </tr>`;
-      }).join("") + `</tbody></table>`;
-  } else {
-    $("panelThreads").innerHTML = '<div class="empty">No thread information collected.</div>';
-  }
-
-  renderModulesTable();
-  renderRegionsTable();
-}
-
-function renderModulesTable() {
+function renderFindings() {
+  const tb = $("tbFindings");
+  const tbl = tb.closest("table");
+  const emp = $("emptyFindings");
+  tb.innerHTML = "";
   if (!currentReport) return;
-  const q = $("modFilter").value.trim().toLowerCase();
-  const rows = currentReport.modules.filter(m =>
-    !q || m.name.toLowerCase().includes(q) || m.path.toLowerCase().includes(q)
-  );
-  $("modFilterCount").textContent = `${rows.length} / ${currentReport.modules.length}`;
-  $("modulesTable").innerHTML = `<table><thead><tr><th>Module</th><th>Base</th><th>Size</th><th>Path</th><th></th></tr></thead><tbody>` +
-    rows.map(m => {
-      const base = hex64(m.base);
-      return `<tr>
-        <td class="mono">${esc(m.name)}</td>
-        <td class="mono copyable" onclick="copyAddr('${base}')">${base}</td>
-        <td class="mono">${hex32(m.size)}</td>
-        <td class="muted">${esc(m.path)}</td>
-        <td style="white-space:nowrap;text-align:right">${!OFFLINE ? `<button class="ghost" onclick="peekHex('${base}')">Hex</button><button class="ghost" onclick="dumpImage('${base}')">Dump</button>` : ""}</td>
-      </tr>`;
-    }).join("") + `</tbody></table>`;
+  const items = (currentReport.anomalies || []).filter((a) => showRuntimeNoise || a.severity !== "INFO");
+  if (!items.length) {
+    tbl.classList.add("hidden");
+    const s = currentReport.summary;
+    const noise = s.runtime_noise || 0;
+    const rt = (currentReport.runtime_tags || ["Native"]).join(" / ");
+    const primary = (currentReport.modules || [])[0];
+    const signedCnt = (currentReport.modules || []).filter((m) => m.signed_hint).length;
+    const unsignedCnt = (currentReport.modules || []).length - signedCnt;
+    emp.className = "clean-panel";
+    emp.innerHTML = `
+      <div class="clean-head">
+        <strong>Clean scan (0/100).</strong> No actionable memory anomalies, inline hooks, IAT detours, or suspicious threads detected for ${esc(currentReport.process_name)} (PID ${currentReport.pid}).
+      </div>
+      <div class="profile-grid">
+        <div class="profile-k">Executable Path</div><div class="profile-v">${esc(currentReport.process_path || (primary ? primary.path : "-"))}</div>
+        <div class="profile-k">Primary Image</div><div class="profile-v">${primary ? (hex64(primary.base) + "  (size " + fmtSz(primary.size) + ", EP " + hex64(primary.entry_point) + ")") : "-"}</div>
+        <div class="profile-k">Runtime Profile</div><div class="profile-v">${esc(rt)} (${esc(currentReport.arch)})</div>
+        <div class="profile-k">Memory Layout</div><div class="profile-v">${s.total_regions} committed regions · ${s.executable_regions} executable · ${s.rwx_regions} RWX · ${s.unlinked_modules} unlinked PEB</div>
+        <div class="profile-k">Loaded Modules</div><div class="profile-v">${currentReport.modules.length} total (${signedCnt} with PE security directory, ${unsignedCnt} unsigned/catalog)</div>
+        <div class="profile-k">Threads</div><div class="profile-v">${currentReport.threads.length} enumerated · 0 suspicious start/RIP</div>
+        <div class="profile-k">Runtime / JIT Info</div><div class="profile-v muted">${noise} expected runtime allocations or CLR self-patches filtered from alert score</div>
+      </div>
+      <div class="clean-links">
+        ${noise > 0 ? `<button class="link-act" id="btnShowNoiseNow">[Show ${noise} Runtime/JIT Entries]</button>` : ""}
+        <button class="link-act" id="btnJumpMem">[Browse ${s.executable_regions} Executable Regions]</button>
+        <button class="link-act" id="btnJumpMods">[Browse ${currentReport.modules.length} Modules]</button>
+        <button class="link-act" id="btnJumpThr">[Browse ${currentReport.threads.length} Threads]</button>
+      </div>
+    `;
+    emp.classList.remove("hidden");
+    if ($("btnShowNoiseNow")) {
+      $("btnShowNoiseNow").onclick = () => {
+        showRuntimeNoise = true;
+        renderTabTools();
+        renderFindings();
+        renderHooks();
+      };
+    }
+    $("btnJumpMem").onclick = () => switchTab("memory");
+    $("btnJumpMods").onclick = () => switchTab("modules");
+    $("btnJumpThr").onclick = () => switchTab("threads");
+    return;
+  }
+  tbl.classList.remove("hidden");
+  emp.className = "empty-state hidden";
+  for (const a of items) {
+    const tr = document.createElement("tr");
+    const canDump = a.kind === "UNBACKED_PE_IMAGE" || a.kind === "STAGED_UNBACKED_PE";
+    tr.innerHTML = `
+      <td class="sev-cell ${esc(a.severity)}">${esc(a.severity)}</td>
+      <td class="mono">${esc(a.kind)}</td>
+      <td class="mono c-acc">${hex64(a.address)}</td>
+      <td class="num dim">${fmtSz(a.size)}</td>
+      <td class="mono dim">${esc(a.module || "-")}</td>
+      <td title="${esc(a.summary)}">${esc(a.summary)}</td>
+      <td>${canDump && !OFFLINE ? `<button class="link-act" data-dump="${hex64(a.address)}">Dump</button>` : `<span class="muted mono">Inspect</span>`}</td>
+    `;
+    tr.onclick = (e) => {
+      const btn = e.target.closest("[data-dump]");
+      if (btn) {
+        $("dumpBase").value = btn.dataset.dump;
+        switchTab("unpack");
+        dumpImage(btn.dataset.dump);
+        return;
+      }
+      markSelected(tr);
+      showAnomalyDetails(a);
+      if (!OFFLINE && a.address) {
+        switchDock("mem");
+        loadMemory(hex64(a.address), true);
+      } else {
+        switchDock("detail");
+      }
+    };
+    tb.appendChild(tr);
+  }
 }
 
-function renderRegionsTable() {
+function showAnomalyDetails(a) {
+  const rows = [
+    ["Kind", a.kind],
+    ["Severity", a.severity],
+    ["Address", hex64(a.address)],
+    ["Size", fmtSz(a.size) + " (" + (a.size || 0) + " B)"],
+    ["Module / Runtime", a.module || "Unbacked"],
+    ["Entropy", a.entropy != null ? a.entropy.toFixed(3) : "-"],
+    ["Summary", a.summary],
+    ["Details", a.details],
+  ];
+  if (a.disasm_preview && a.disasm_preview.length) {
+    rows.push(["Disasm Preview", a.disasm_preview.join(" ; ")]);
+  }
+  if (a.ioc_strings && a.ioc_strings.length) {
+    rows.push(["IOC Strings", a.ioc_strings.join("  |  ")]);
+  }
+  $("detailGrid").innerHTML = rows
+    .map(([k, v]) => `<div class="detail-k">${esc(k)}</div><div class="detail-v">${esc(v)}</div>`)
+    .join("");
+}
+
+function renderHooks() {
+  const tb = $("tbHooks");
+  const tbl = tb.closest("table");
+  const emp = $("emptyHooks");
+  tb.innerHTML = "";
   if (!currentReport) return;
-  const q = $("regSearch").value.trim().toLowerCase();
-  const matched = currentReport.regions.filter(reg => {
-    if (regFilterMode === "exec" && !reg.executable) return false;
-    if (regFilterMode === "rwx" && !(reg.executable && reg.writable)) return false;
-    if (regFilterMode === "unbacked" && !(reg.executable && reg.mem_type !== "IMAGE" && !reg.mapped_module)) return false;
-    if (regFilterMode === "private" && reg.mem_type !== "PRIVATE") return false;
-    if (!q) return true;
-    const addr = hex64(reg.base);
-    return addr.includes(q) || (reg.mapped_module || "").toLowerCase().includes(q) || reg.protect.toLowerCase().includes(q);
-  });
-  const sorted = [...matched].sort((a, b) => (b.executable - a.executable) || (b.writable - a.writable));
-  const shown = sorted.slice(0, 400);
-  $("regFilterCount").textContent = `Showing ${shown.length} of ${matched.length} (${currentReport.regions.length} total)`;
-  $("regionsTable").innerHTML = `<table><thead><tr><th>Base</th><th>Size</th><th>Type</th><th>Protect</th><th>Owner</th><th></th></tr></thead><tbody>` +
-    shown.map(reg => {
-      const base = hex64(reg.base);
-      return `<tr>
-        <td class="mono copyable" onclick="copyAddr('${base}')">${base}</td>
-        <td class="mono">0x${reg.size.toString(16)}</td>
-        <td class="mono">${esc(reg.mem_type)}</td>
-        <td><span class="tag ${reg.executable && reg.writable ? "RWX" : (reg.executable ? "RX" : "CLEAN")}">${esc(reg.protect)}</span></td>
-        <td class="mono">${esc(reg.mapped_module || "(unbacked)")}</td>
-        <td style="text-align:right">${!OFFLINE ? `<button class="ghost" onclick="peekHex('${base}')">Hex</button>` : ""}</td>
-      </tr>`;
-    }).join("") + `</tbody></table>`;
+  const hooks = (currentReport.hook_diffs || []).filter((h) => showRuntimeNoise || h.classification !== "RUNTIME_SELF_PATCH");
+  const iats = currentReport.iat_hooks || [];
+  if (!hooks.length && !iats.length) {
+    tbl.classList.add("hidden");
+    const selfPatches = (currentReport.hook_diffs || []).filter((h) => h.classification === "RUNTIME_SELF_PATCH").length;
+    emp.innerHTML = `<strong>No actionable inline or IAT hooks detected.</strong>` +
+      (selfPatches > 0 ? ` <span class="muted">${selfPatches} benign CLR/runtime self-patches hidden.</span>` : "");
+    emp.classList.remove("hidden");
+    return;
+  }
+  tbl.classList.remove("hidden");
+  emp.classList.add("hidden");
+
+  for (const h of iats) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td class="sev-cell HIGH">IAT_HOOK</td>
+      <td class="mono">${esc(h.module)}</td>
+      <td class="mono dim">${hex32(h.thunk_rva)}</td>
+      <td class="mono">${esc(h.expected_dll)}!${esc(h.expected_api)}</td>
+      <td class="num dim">8</td>
+      <td class="mono c-hi">${esc(h.actual_owner)}</td>
+      <td class="mono c-acc">${hex64(h.actual_va)}</td>
+    `;
+    tr.onclick = () => {
+      markSelected(tr);
+      $("detailGrid").innerHTML = `
+        <div class="detail-k">Type</div><div class="detail-v c-hi">IAT Detour</div>
+        <div class="detail-k">Module</div><div class="detail-v">${esc(h.module)} (RVA ${hex32(h.thunk_rva)})</div>
+        <div class="detail-k">Expected API</div><div class="detail-v">${esc(h.expected_dll)}!${esc(h.expected_api)}</div>
+        <div class="detail-k">Actual Target</div><div class="detail-v c-hi">${hex64(h.actual_va)} (${esc(h.actual_owner)})</div>
+      `;
+      if (!OFFLINE) { switchDock("mem"); loadMemory(hex64(h.actual_va), true); }
+      else switchDock("detail");
+    };
+    tb.appendChild(tr);
+  }
+
+  for (const d of hooks) {
+    const tr = document.createElement("tr");
+    const cls = d.classification || "PATCH";
+    const sev = cls === "RUNTIME_SELF_PATCH" ? "INFO" : "HIGH";
+    const lbl = cls === "RUNTIME_SELF_PATCH" ? "SELF_PATCH" : cls;
+    tr.innerHTML = `
+      <td class="sev-cell ${sev}">${esc(lbl)}</td>
+      <td class="mono">${esc(d.module)}</td>
+      <td class="mono dim">${hex32(d.rva)}</td>
+      <td class="mono">${esc(d.export_hint || d.section)}</td>
+      <td class="num dim">${d.length}</td>
+      <td class="mono ${d.detour_owner ? "c-hi" : "muted"}">${esc(d.detour_owner || "-")}</td>
+      <td class="mono dim">${esc((d.live_disasm || []).slice(0, 2).join(" ; "))}</td>
+    `;
+    tr.onclick = () => {
+      markSelected(tr);
+      renderHookDiffDock(d);
+      switchDock("hookdiff");
+    };
+    tb.appendChild(tr);
+  }
 }
 
-function renderMemMapSvg(regions) {
-  const svg = $("memMapSvg");
-  const execRegs = regions.filter(r => r.executable);
-  if (!execRegs.length) { svg.innerHTML = ""; return; }
-  const prioritized = [...execRegs].sort((a, b) => {
-    const ua = (a.mem_type !== "IMAGE" && !a.mapped_module) ? 1 : 0;
-    const ub = (b.mem_type !== "IMAGE" && !b.mapped_module) ? 1 : 0;
-    return ua - ub;
+function renderHookDiffDock(d) {
+  const db = (d.disk_hex || "").trim().split(/\s+/).filter(Boolean);
+  const lb = (d.live_hex || "").trim().split(/\s+/).filter(Boolean);
+  const n = Math.max(db.length, lb.length);
+  let diskHtml = "";
+  let liveHtml = "";
+  for (let i = 0; i < n; i++) {
+    const a = db[i] || "--";
+    const b = lb[i] || "--";
+    if (a === b) {
+      diskHtml += `<span class="b-eq">${esc(a)}</span>`;
+      liveHtml += `<span class="b-eq">${esc(b)}</span>`;
+    } else {
+      diskHtml += `<span class="b-orig">${esc(a)}</span>`;
+      liveHtml += `<span class="b-chg">${esc(b)}</span>`;
+    }
+  }
+  const tgtLine = d.detour_owner
+    ? `<div style="margin-bottom:6px"><span class="muted">Resolved target: </span><span class="c-hi">${esc(d.detour_owner)}</span>${d.detour_target && !OFFLINE ? ` <button class="link-act" id="btnFollowDetour">[Inspect Target]</button>` : ""}</div>`
+    : "";
+  $("hookDiffSplit").innerHTML = `
+    <div class="diff-col">
+      <div class="diff-hdr">On-Disk Relocated (${esc(d.module)} ${esc(d.section)} @ ${hex32(d.rva)})</div>
+      <div class="byte-strip">${diskHtml}</div>
+      ${(d.disk_disasm || []).map((l) => `<div class="dim">${esc(l)}</div>`).join("")}
+    </div>
+    <div class="diff-col">
+      <div class="diff-hdr">Live Memory (${hex64(d.va)} · ${esc(d.classification || "PATCH")}) ${!OFFLINE ? `<button class="link-act" id="btnPeekPatch">[Open in Disasm]</button>` : ""}</div>
+      ${tgtLine}
+      <div class="byte-strip">${liveHtml}</div>
+      ${(d.live_disasm || []).map((l) => `<div style="color:var(--ink)">${esc(l)}</div>`).join("")}
+    </div>
+  `;
+  if ($("btnPeekPatch")) {
+    $("btnPeekPatch").onclick = () => { switchDock("mem"); loadMemory(hex64(d.va), true); };
+  }
+  if ($("btnFollowDetour") && d.detour_target) {
+    $("btnFollowDetour").onclick = () => { switchDock("mem"); loadMemory(hex64(d.detour_target), true); };
+  }
+}
+
+function renderMemory() {
+  const tb = $("tbMemory");
+  tb.innerHTML = "";
+  if (!currentReport) return;
+  const list = (currentReport.regions || []).filter((r) => {
+    if (memExecOnly && !r.executable) return false;
+    if (!memFilterText) return true;
+    const hay = (hex64(r.base) + " " + r.protect + " " + r.mem_type + " " + (r.mapped_module || "unbacked")).toLowerCase();
+    return hay.includes(memFilterText);
   });
-  const slotW = 1000 / Math.max(prioritized.length, 1);
-  svg.innerHTML = prioritized.map((r, i) => {
-    const unbacked = r.mem_type !== "IMAGE" && !r.mapped_module;
-    const fill = unbacked ? "#e55353" : (r.writable ? "#e0a24a" : "#3e6cb9");
-    const x = (i * slotW).toFixed(2);
-    const w = Math.max(slotW - 1, unbacked ? 5 : 2).toFixed(2);
-    const addr = hex64(r.base);
-    const label = `${addr} · ${r.mem_type} ${r.protect} · ${r.mapped_module || "unbacked"} (${(r.size / 1024).toFixed(0)} KB)`;
-    const clickAttr = OFFLINE ? "" : `class="clickable" onclick="peekHex('${addr}')"`;
-    return `<rect x="${x}" y="2" width="${w}" height="16" rx="1.5" fill="${fill}" opacity="0.88" ${clickAttr}><title>${esc(label)}</title></rect>`;
+  const frag = document.createDocumentFragment();
+  for (const r of list.slice(0, 600)) {
+    const tr = document.createElement("tr");
+    const isUnb = r.executable && r.mem_type !== "IMAGE" && !r.mapped_module;
+    const protCls = (r.executable && r.writable) ? "c-med" : (r.executable ? "c-acc" : "dim");
+    tr.innerHTML = `
+      <td class="mono c-acc">${hex64(r.base)}</td>
+      <td class="num dim">${fmtSz(r.size)}</td>
+      <td class="mono ${protCls}">${esc(r.protect)}</td>
+      <td class="mono dim">${esc(r.mem_type)}</td>
+      <td class="mono">${esc(r.mapped_module || (isUnb ? "[unbacked]" : "-"))}</td>
+      <td class="muted mono">${isUnb ? ((currentReport.runtime_tags || []).some((t) => t !== "Native") ? "unbacked exec (JIT runtime)" : "unbacked executable") : (r.mapped_module ? "image view" : "data")}</td>
+    `;
+    tr.onclick = () => {
+      markSelected(tr);
+      if (!OFFLINE) { switchDock("mem"); loadMemory(hex64(r.base), true); }
+    };
+    frag.appendChild(tr);
+  }
+  tb.appendChild(frag);
+}
+
+function renderModules() {
+  const tb = $("tbModules");
+  tb.innerHTML = "";
+  if (!currentReport) return;
+  const list = (currentReport.modules || []).filter((m) => {
+    if (modUnsignedOnly && m.signed_hint) return false;
+    if (!modFilterText) return true;
+    return (m.name + " " + m.path + " " + hex64(m.base)).toLowerCase().includes(modFilterText);
+  });
+  const frag = document.createDocumentFragment();
+  for (const m of list) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td class="mono">${esc(m.name)}</td>
+      <td class="mono c-acc">${hex64(m.base)}</td>
+      <td class="num dim">${fmtSz(m.size)}</td>
+      <td class="mono ${m.signed_hint ? "c-ok" : "muted"}">${m.signed_hint ? "PE-Sig" : "-"}</td>
+      <td class="mono muted" title="${esc(m.path)}">${esc(m.path)}</td>
+      <td>${!OFFLINE ? `<button class="link-act" data-dump="${hex64(m.base)}">Dump</button>` : ""}</td>
+    `;
+    tr.onclick = (e) => {
+      const btn = e.target.closest("[data-dump]");
+      if (btn) {
+        $("dumpBase").value = btn.dataset.dump;
+        switchTab("unpack");
+        dumpImage(btn.dataset.dump);
+        return;
+      }
+      markSelected(tr);
+      if (!OFFLINE) { switchDock("mem"); loadMemory(hex64(m.entry_point || m.base), true); }
+    };
+    frag.appendChild(tr);
+  }
+  tb.appendChild(frag);
+}
+
+function renderThreads() {
+  const tb = $("tbThreads");
+  tb.innerHTML = "";
+  if (!currentReport) return;
+  const frag = document.createDocumentFragment();
+  for (const t of (currentReport.threads || [])) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td class="mono ${t.suspicious ? "c-hi" : ""}">${t.tid}</td>
+      <td class="mono c-acc">${hex64(t.start_address)}</td>
+      <td class="mono dim">${esc(t.start_symbol || t.owner_module || "[unbacked]")}</td>
+      <td class="mono dim">${t.current_rip ? hex64(t.current_rip) : "-"}</td>
+      <td class="mono dim">${esc(t.rip_symbol || (t.current_rip ? "[unbacked]" : "-"))}</td>
+      <td class="${t.suspicious ? "c-hi" : "c-ok"}">${esc(t.suspicious ? (t.reason || "Suspicious") : "Normal")}</td>
+    `;
+    tr.onclick = () => {
+      markSelected(tr);
+      const addr = t.current_rip || t.start_address;
+      if (!OFFLINE && addr) { switchDock("mem"); loadMemory(hex64(addr), true); }
+    };
+    frag.appendChild(tr);
+  }
+  tb.appendChild(frag);
+}
+
+function updateNavButtons() {
+  $("btnNavBack").disabled = navIdx <= 0;
+  $("btnNavFwd").disabled = navIdx < 0 || navIdx >= navHistory.length - 1;
+}
+
+async function loadMemory(addrHex, pushHistory) {
+  if (!currentReport || OFFLINE) return;
+  const len = $("memLen").value || "512";
+  $("memAddr").value = addrHex;
+  if (pushHistory) {
+    if (navHistory[navIdx] !== addrHex) {
+      navHistory = navHistory.slice(0, navIdx + 1);
+      navHistory.push(addrHex);
+      if (navHistory.length > 64) navHistory.shift();
+      navIdx = navHistory.length - 1;
+    }
+  }
+  updateNavButtons();
+  try {
+    const res = await fetch(`/api/mem?pid=${currentReport.pid}&addr=${encodeURIComponent(addrHex)}&len=${len}`);
+    const data = await res.json();
+    if (!res.ok) {
+      $("hexPane").innerHTML = `<span class="c-hi">${esc(data.error || "Read failed")}</span>`;
+      $("disPane").innerHTML = "";
+      return;
+    }
+    renderHexDump(data.addr, data.bytes || []);
+    renderDisasm(data.disasm || []);
+  } catch (e) {
+    $("hexPane").innerHTML = `<span class="c-hi">${esc(e.message)}</span>`;
+  }
+}
+
+function renderHexDump(baseHex, byteArr) {
+  const bytes = Array.isArray(byteArr) ? byteArr : [];
+  const base = BigInt(baseHex || "0x0");
+  let html = "";
+  for (let i = 0; i < bytes.length; i += 16) {
+    const slice = bytes.slice(i, i + 16);
+    const addr = "0x" + (base + BigInt(i)).toString(16).padStart(16, "0");
+    const hexToks = slice.map((b) => (b & 0xFF).toString(16).padStart(2, "0"));
+    const left = hexToks.slice(0, 8).join(" ").padEnd(23, " ");
+    const right = hexToks.slice(8, 16).join(" ").padEnd(23, " ");
+    let ascii = "";
+    for (const c of slice) {
+      ascii += (c >= 32 && c <= 126) ? String.fromCharCode(c) : ".";
+    }
+    html += `<div class="hex-line"><span class="hex-addr" data-copy="${addr}">${addr}</span>  ${left}  ${right}  <span class="hex-asc">${esc(ascii)}</span></div>`;
+  }
+  $("hexPane").innerHTML = html || `<span class="muted">No readable bytes at ${esc(baseHex)}</span>`;
+}
+
+function renderDisasm(lines) {
+  if (!lines.length) {
+    $("disPane").innerHTML = `<span class="muted">No instructions decoded.</span>`;
+    return;
+  }
+  $("disPane").innerHTML = lines.map((l) => {
+    const txtHtml = l.target_va
+      ? `<span class="dis-jmp" data-goto="${esc(l.target_va)}">${esc(l.text)}</span>`
+      : esc(l.text);
+    const note = l.note ? `<span class="dis-note">; ${esc(l.note)}</span>` : "";
+    return `<div class="dis-row"><span class="dis-va" data-copy="${esc(l.va)}">${esc(l.va)}</span><span class="dis-bytes">${esc(l.bytes)}</span><span class="dis-op">${txtHtml}${note}</span></div>`;
   }).join("");
 }
 
-function renderDumpResult(d, containerEl, showMainDownload) {
-  if (d.artifact_id) lastArtifactId = d.artifact_id;
-  if (showMainDownload) $("btnDownloadPe").style.display = "";
-  const pl = d.pe_lens;
-  let html = `
-    <div class="telemetry" style="border:1px solid var(--line);border-radius:5px;margin-bottom:10px">
-      <div class="t-cell"><span class="t-k">OEP RVA</span><span class="t-v">${hex32(d.oep_rva)}</span></div>
-      <div class="t-cell"><span class="t-k">Size</span><span class="t-v">${(d.raw_size / 1024).toFixed(1)} -> ${(d.rebuilt_size / 1024).toFixed(1)} KB</span></div>
-      <div class="t-cell"><span class="t-k">.kiwiiat</span><span class="t-v good">${d.iat_dlls} DLLs · ${d.iat_thunks} thunks</span></div>
-      <div class="t-cell"><span class="t-k">pe-lens</span><span class="t-v">${pl ? `${pl.verdict} (${pl.triage_score}/100)` : "--"}</span></div>
-      <div class="t-cell"><span class="t-k">CheckSum</span><span class="t-v ${pl && pl.checksum_valid ? "good" : "warn"}">${pl ? (pl.checksum_valid ? "Valid" : "Mismatch") : "--"}</span></div>
-    </div>
-    ${d.trigger_reason ? `<div class="mono" style="margin-bottom:6px;color:var(--accent)">${esc(d.trigger_reason)}</div>` : ""}
-    <div class="muted mono" style="margin-bottom:8px">SHA-256 ${esc(d.sha256)} · BLAKE3 ${esc(d.blake3)}</div>
-    <ul class="muted" style="margin:0 0 10px;padding-left:16px">${(d.notes || []).map(n => `<li>${esc(n)}</li>`).join("")}</ul>
-  `;
-  if ((d.iat_groups || []).length) {
-    html += `<div class="iat-grid">` + d.iat_groups.map(g => `
-      <div class="iat-card">
-        <h4>${esc(g.dll_name)} @ ${hex32(g.first_thunk_rva)} (${g.thunks.length})</h4>
-        <ul>${g.thunks.map(t => `<li>${hex32(t.thunk_rva)} ${esc(t.name || ("#" + t.ordinal))}</li>`).join("")}</ul>
-      </div>
-    `).join("") + `</div>`;
+async function searchMemory() {
+  if (!currentReport || OFFLINE) return;
+  const q = $("memFind").value.trim();
+  const base = $("memAddr").value.trim();
+  if (!q || !base) return;
+  const isHex = /^([0-9a-fA-F]{2})(\s+[0-9a-fA-F]{2})+$/.test(q);
+  const mode = isHex ? "hex" : "ascii";
+  setStatus("Searching 64 KB at " + base + " (" + mode + ")...");
+  const res = await fetch(`/api/mem/search?pid=${currentReport.pid}&addr=${encodeURIComponent(base)}&mode=${mode}&q=${encodeURIComponent(q)}`);
+  const data = await res.json();
+  const bar = $("searchBar");
+  if (!res.ok) {
+    bar.innerHTML = `<span class="c-hi">${esc(data.error || "Search failed")}</span>`;
+    bar.classList.remove("hidden");
+    return;
   }
-  containerEl.innerHTML = html;
+  const hits = data.hits || [];
+  if (!hits.length) {
+    bar.innerHTML = `<span class="muted">0 matches in 64 KB for "${esc(q)}"</span><button class="dock-btn" id="btnCloseFind" style="margin-left:auto">x</button>`;
+  } else {
+    bar.innerHTML = `<span>${hits.length} match(es):</span>` +
+      hits.slice(0, 12).map((h) => `<button class="link-act" data-goto="${esc(h.va)}">${esc(h.va)}</button>`).join("") +
+      `<button class="dock-btn" id="btnCloseFind" style="margin-left:auto">x</button>`;
+  }
+  bar.classList.remove("hidden");
+  $("btnCloseFind").onclick = () => bar.classList.add("hidden");
+  setStatus("Search found " + hits.length + " hit(s)");
 }
 
-async function dumpImage(baseHex) {
+function renderDumpResult(d) {
+  const pl = d.pe_lens;
+  const evHtml = (d.trace_events && d.trace_events.length)
+    ? `<div class="form-sec-title" style="margin-bottom:4px">Debugger Trace Timeline (${d.trace_events.length})</div><div class="event-log">${d.trace_events.map((e) => `<div>${esc(e)}</div>`).join("")}</div>`
+    : "";
+  const dlBtn = d.artifact_id
+    ? `<button class="tb-btn primary" id="btnDlExe" style="margin-bottom:10px">Download Rebuilt .exe (${fmtSz(d.rebuilt_size)})</button>`
+    : "";
+  let html = dlBtn + evHtml + `
+    <table class="kv-table">
+      ${d.trigger_reason ? `<tr><td>Trigger</td><td class="c-ok">${esc(d.trigger_reason)}</td></tr>` : ""}
+      <tr><td>Image Base</td><td>${hex64(d.base_address)}</td></tr>
+      <tr><td>Captured OEP</td><td class="c-acc">${hex32(d.oep_rva)}</td></tr>
+      <tr><td>Size</td><td>${fmtSz(d.raw_size)} -> ${fmtSz(d.rebuilt_size)}</td></tr>
+      <tr><td>IAT Rebuilt</td><td>${d.iat_rebuilt ? (d.iat_dlls + " DLLs / " + d.iat_thunks + " thunks") : "disabled"}</td></tr>
+      ${pl ? `<tr><td>pe-lens Check</td><td class="${pl.checksum_valid ? "c-ok" : "c-med"}">${esc(pl.verdict)} (${pl.triage_score}/100) · checksum=${pl.checksum_valid} · sections=${pl.sections} · imports=${pl.import_dlls}/${pl.import_functions}</td></tr>` : ""}
+      <tr><td>SHA-256</td><td class="dim">${esc(d.sha256)}</td></tr>
+      <tr><td>BLAKE3</td><td class="dim">${esc(d.blake3)}</td></tr>
+    </table>
+  `;
+  if (d.notes && d.notes.length) {
+    html += `<div class="form-sec-title" style="margin-bottom:4px">Rebuilder Notes</div><div class="event-log">${d.notes.map((n) => `<div>${esc(n)}</div>`).join("")}</div>`;
+  }
+  if (d.iat_groups && d.iat_groups.length) {
+    html += `<div class="form-sec-title">Reconstructed .kiwiiat (${d.iat_groups.length} DLLs)</div><div class="iat-cols">` +
+      d.iat_groups.map((g) => `<div class="iat-box"><h4>${esc(g.dll_name)} @ ${hex32(g.first_thunk_rva)} (${g.thunks.length})</h4><ul>${g.thunks.map((t) => `<li>${hex32(t.thunk_rva)} ${esc(t.name || ("#" + t.ordinal))}</li>`).join("")}</ul></div>`).join("") +
+      `</div>`;
+  }
+  $("unpackOut").innerHTML = html;
+  if ($("btnDlExe") && d.artifact_id) {
+    $("btnDlExe").onclick = () => downloadWithToken(`/api/dump/download?id=${encodeURIComponent(d.artifact_id)}`, "rebuilt.exe");
+  }
+}
+
+async function dumpImage(baseOverride) {
   if (!currentReport || OFFLINE) return;
-  switchTab("dump");
-  setStatus(`Dumping PID ${currentReport.pid} and rebuilding .kiwiiat...`);
+  switchTab("unpack");
+  setStatus("Dumping PID " + currentReport.pid + " and rebuilding .kiwiiat...");
   const qs = new URLSearchParams({
     pid: String(currentReport.pid),
     rebuild_iat: $("chkDumpIat").checked ? "1" : "0",
     compact: $("chkDumpCompact").checked ? "1" : "0",
   });
-  if (baseHex) qs.set("base", baseHex);
+  const baseVal = baseOverride || $("dumpBase").value.trim();
+  if (baseVal) qs.set("base", baseVal);
   const oep = $("dumpOep").value.trim();
   if (oep) qs.set("oep", oep);
-  try {
-    const res = await fetch(`/api/dump?${qs.toString()}`, {
-      method: "POST",
-      headers: { "X-Kiwi-Dump-Token": CSRF }
-    });
-    const d = await res.json();
-    if (!res.ok) {
-      $("dumpBody").innerHTML = `<div class="empty" style="color:var(--danger)">${esc(d.error || "Dump failed")}</div>`;
-      setStatus(`Dump failed: ${d.error}`);
-      return;
-    }
-    $("dumpMeta").textContent = `Rebuilt from PID ${d.pid} @ ${hex64(d.base_address)}`;
-    renderDumpResult(d, $("dumpBody"), true);
-    setStatus(`Rebuilt PE32+ (${d.iat_dlls} DLLs, ${d.iat_thunks} thunks).`);
-  } catch (e) {
-    setStatus(`Dump error: ${e.message}`);
+  const res = await fetch("/api/dump?" + qs.toString(), {
+    method: "POST",
+    headers: { "X-Kiwi-Dump-Token": CSRF }
+  });
+  const d = await res.json();
+  if (!res.ok) {
+    $("unpackOut").innerHTML = `<div class="c-hi">${esc(d.error || "Dump failed")}</div>`;
+    setStatus("Dump failed: " + (d.error || res.status));
+    return;
   }
+  renderDumpResult(d);
+  setStatus("Dumped and rebuilt PE32+ (" + d.iat_dlls + " DLLs, " + d.iat_thunks + " thunks)");
 }
 
 async function runTrace() {
   if (OFFLINE) return;
   const path = $("tracePath").value.trim();
-  if (!path) return;
-  $("btnRunTrace").disabled = true;
-  setStatus(`Tracing ${path}...`);
+  if (!path) { setStatus("Enter a local PE32+ executable path to trace."); return; }
+  setStatus("Tracing " + path + " under DEBUG_ONLY_THIS_PROCESS...");
+  $("unpackOut").innerHTML = `<div class="muted">Running controlled debugger trace...</div>`;
   const payload = {
     path,
+    args: $("traceArgs").value.trim() || null,
     mode: $("traceMode").value,
     oep: $("traceOep").value.trim() || null,
+    timeout_ms: parseInt($("traceTimeout").value, 10) || 8000,
+    rebuild_iat: $("chkTraceIat").checked,
     compact: $("chkTraceCompact").checked,
-    timeout_ms: Number($("traceTimeout").value) || 8000,
   };
-  try {
-    const res = await fetch("/api/trace", {
-      method: "POST",
-      headers: { "X-Kiwi-Dump-Token": CSRF, "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    });
-    const d = await res.json();
-    if (!res.ok) {
-      $("traceBody").innerHTML = `<div class="empty" style="color:var(--danger)">${esc(d.error || "Trace failed")}</div>`;
-      setStatus(`Trace failed: ${d.error}`);
-      return;
-    }
-    renderDumpResult(d, $("traceBody"), false);
-    const aid = esc(d.artifact_id || "");
-    $("traceBody").insertAdjacentHTML("afterbegin", `<div class="toolbar-row"><button class="primary" onclick="downloadArtifact('${aid}', 'unpacked.exe')">Download Unpacked .exe</button></div>`);
-    setStatus(`Unpacked ${path} at OEP ${hex32(d.oep_rva)} (${d.iat_thunks} thunks rebuilt).`);
-  } catch (e) {
-    setStatus(`Trace error: ${e.message}`);
-  } finally {
-    $("btnRunTrace").disabled = false;
+  const res = await fetch("/api/trace", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Kiwi-Dump-Token": CSRF },
+    body: JSON.stringify(payload)
+  });
+  const d = await res.json();
+  if (!res.ok) {
+    $("unpackOut").innerHTML = `<div class="c-hi">${esc(d.error || "Trace failed")}</div>`;
+    setStatus("Trace failed: " + (d.error || res.status));
+    return;
   }
-}
-
-async function downloadArtifact(artId, fallbackName) {
-  const qs = artId ? `?id=${encodeURIComponent(artId)}` : "";
-  try {
-    const res = await fetch(`/api/dump/download${qs}`, {
-      headers: { "X-Kiwi-Dump-Token": CSRF }
-    });
-    if (!res.ok) {
-      setStatus(`Download failed (${res.status})`);
-      return;
-    }
-    const cd = res.headers.get("content-disposition") || "";
-    const m = cd.match(/filename="([^"]+)"/);
-    const filename = m ? m[1] : fallbackName;
-    const blob = await res.blob();
-    triggerBlobSave(blob, filename);
-  } catch (e) {
-    setStatus(`Download error: ${e.message}`);
-  }
-}
-
-async function exportReport(kind) {
-  if (!currentReport || OFFLINE) return;
-  const ext = kind === "yara" ? "yar" : kind;
-  try {
-    const res = await fetch(`/api/report/${kind}`, {
-      headers: { "X-Kiwi-Dump-Token": CSRF }
-    });
-    if (!res.ok) {
-      setStatus(`Export failed (${res.status})`);
-      return;
-    }
-    const blob = await res.blob();
-    triggerBlobSave(blob, `kiwi-dump_${currentReport.pid}.${ext}`);
-    setStatus(`Exported ${kind.toUpperCase()} report for PID ${currentReport.pid}.`);
-  } catch (e) {
-    setStatus(`Export error: ${e.message}`);
-  }
-}
-
-function triggerBlobSave(blob, filename) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  renderDumpResult(d);
+  setStatus("Trace captured OEP " + hex32(d.oep_rva) + " (" + d.iat_thunks + " IAT thunks)");
 }
 
 async function pinBaseline() {
   if (!currentReport || OFFLINE) return;
-  try {
-    const res = await fetch("/api/baseline", {
-      method: "POST",
-      headers: { "X-Kiwi-Dump-Token": CSRF }
-    });
-    const d = await res.json();
-    if (!res.ok) { setStatus(`Baseline failed: ${d.error}`); return; }
-    $("baselineBadge").textContent = `Baseline: ${d.process_name} (PID ${d.pid})`;
-    $("btnRunDiff").disabled = false;
-    setStatus(`Pinned baseline for ${d.process_name} (PID ${d.pid}).`);
-  } catch (e) {
-    setStatus(`Baseline error: ${e.message}`);
-  }
+  const res = await fetch("/api/baseline", { method: "POST", headers: { "X-Kiwi-Dump-Token": CSRF } });
+  const d = await res.json();
+  if (!res.ok) { setStatus("Baseline failed: " + (d.error || res.status)); return; }
+  baselineInfo = d;
+  $("btnDiff").disabled = false;
+  setStatus("Pinned baseline for " + d.process_name + " (PID " + d.pid + ")");
 }
 
-async function runBaselineDiff() {
-  if (OFFLINE) return;
+async function runDiff() {
+  if (!baselineInfo || OFFLINE) return;
   switchTab("diff");
-  setStatus("Diffing live process against pinned baseline...");
-  const qs = currentReport ? `?pid=${currentReport.pid}` : "";
-  try {
-    const res = await fetch(`/api/diff${qs}`, {
-      method: "POST",
-      headers: { "X-Kiwi-Dump-Token": CSRF }
-    });
-    const d = await res.json();
-    if (!res.ok) {
-      $("diffBody").innerHTML = `<div class="empty" style="color:var(--danger)">${esc(d.error || "Diff failed")}</div>`;
-      return;
-    }
-    $("diffBody").innerHTML = `
-      <div class="telemetry" style="border:1px solid var(--line);border-radius:5px;margin-bottom:12px">
-        <div class="t-cell"><span class="t-k">Score Delta</span><span class="t-v">${d.baseline_score} -> ${d.current_score}</span></div>
-        <div class="t-cell"><span class="t-k">New Exec Regions</span><span class="t-v ${d.new_exec_regions.length ? "danger" : "good"}">${d.new_exec_regions.length}</span></div>
-        <div class="t-cell"><span class="t-k">Prot Escalations</span><span class="t-v ${d.protect_escalations.length ? "danger" : "good"}">${d.protect_escalations.length}</span></div>
-        <div class="t-cell"><span class="t-k">New Modules</span><span class="t-v">${d.new_modules.length}</span></div>
-        <div class="t-cell"><span class="t-k">New Hooks</span><span class="t-v ${d.new_hooks.length ? "danger" : "good"}">${d.new_hooks.length}</span></div>
-        <div class="t-cell"><span class="t-k">New Flagged Thr</span><span class="t-v ${d.new_suspicious_threads.length ? "danger" : "good"}">${d.new_suspicious_threads.length}</span></div>
-      </div>
-      <div class="section-title">New Executable Regions (${d.new_exec_regions.length})</div>
-      ${d.new_exec_regions.length ? `<table><thead><tr><th>Base</th><th>Size</th><th>Type</th><th>Protect</th><th></th></tr></thead><tbody>` +
-        d.new_exec_regions.map(r => `<tr><td class="mono">${hex64(r.base)}</td><td class="mono">0x${r.size.toString(16)}</td><td class="mono">${esc(r.mem_type)}</td><td><span class="tag RWX">${esc(r.protect)}</span></td><td><button class="ghost" onclick="peekHex('${hex64(r.base)}')">Hex</button></td></tr>`).join("") + `</tbody></table>` : `<div class="muted">None.</div>`}
-      <div class="section-title">Protection Escalations (${d.protect_escalations.length})</div>
-      ${d.protect_escalations.length ? `<table><thead><tr><th>Base</th><th>Old -> New</th><th>Owner</th></tr></thead><tbody>` +
-        d.protect_escalations.map(p => `<tr><td class="mono">${hex64(p.base)}</td><td class="mono">${esc(p.old_protect)} -> <span class="tag HIGH">${esc(p.new_protect)}</span></td><td class="mono">${esc(p.owner || "(unbacked)")}</td></tr>`).join("") + `</tbody></table>` : `<div class="muted">None.</div>`}
-      <div class="section-title">Newly Loaded Modules (${d.new_modules.length})</div>
-      ${d.new_modules.length ? `<table><thead><tr><th>Name</th><th>Base</th><th>Path</th></tr></thead><tbody>` +
-        d.new_modules.map(m => `<tr><td class="mono">${esc(m.name)}</td><td class="mono">${hex64(m.base)}</td><td class="muted">${esc(m.path)}</td></tr>`).join("") + `</tbody></table>` : `<div class="muted">None.</div>`}
-    `;
-    setStatus(`Baseline diff complete for ${d.process_name} (PID ${d.pid}).`);
-  } catch (e) {
-    setStatus(`Diff error: ${e.message}`);
-  }
-}
-
-function updateHexNavButtons() {
-  $("btnHexBack").disabled = hexHistIdx <= 0;
-  $("btnHexFwd").disabled = hexHistIdx < 0 || hexHistIdx >= hexHistory.length - 1;
-}
-
-async function peekHex(addrHex, recordHistory = true) {
-  if (!currentReport || OFFLINE || !addrHex) return;
-  switchTab("hex");
-  $("hexAddr").value = addrHex;
-  const len = Number($("hexLen").value) || 512;
-  if (recordHistory) {
-    if (hexHistIdx < hexHistory.length - 1) hexHistory = hexHistory.slice(0, hexHistIdx + 1);
-    if (hexHistory[hexHistory.length - 1] !== addrHex) {
-      hexHistory.push(addrHex);
-      hexHistIdx = hexHistory.length - 1;
-    }
-  }
-  updateHexNavButtons();
-  try {
-    const res = await fetch(`/api/mem?pid=${currentReport.pid}&addr=${encodeURIComponent(addrHex)}&len=${len}`);
-    const d = await res.json();
-    if (!res.ok) {
-      $("hexView").textContent = `Error: ${d.error}`;
-      $("disasmView").textContent = "";
-      return;
-    }
-    const base = BigInt(d.addr);
-    const bytes = d.bytes || [];
-    const lines = [];
-    for (let i = 0; i < bytes.length; i += 16) {
-      const chunk = bytes.slice(i, i + 16);
-      const hexPart = chunk.map(b => b.toString(16).padStart(2, "0")).join(" ").padEnd(47, " ");
-      const asciiPart = chunk.map(b => (b >= 32 && b <= 126) ? String.fromCharCode(b) : ".").join("");
-      lines.push(`${(base + BigInt(i)).toString(16).padStart(16, "0")}  ${hexPart}  ${asciiPart}`);
-    }
-    $("hexView").textContent = lines.join("\n");
-    const dis = d.disasm || [];
-    $("disasmView").innerHTML = dis.length ? dis.map(l => {
-      let textHtml = esc(l.text);
-      if (l.target_va) {
-        textHtml = textHtml.replace(/0x[0-9a-fA-F]+/, m => `<span class="va-link" onclick="peekHex('${esc(l.target_va)}')">${m}</span>`);
-      }
-      const noteHtml = l.note ? `  <span class="sym-note">; ${esc(l.note)}</span>` : "";
-      return `${esc(l.va)}  ${esc(l.bytes.padEnd(20, " "))}  ${textHtml}${noteHtml}`;
-    }).join("\n") : "No decodable instructions.";
-  } catch (e) {
-    $("hexView").textContent = `Network error: ${e.message}`;
-  }
-}
-
-async function searchMem() {
-  if (!currentReport || OFFLINE) return;
-  const addr = $("hexAddr").value.trim();
-  const q = $("memSearchQ").value.trim();
-  const mode = $("memSearchMode").value;
-  if (!addr || !q) return;
-  try {
-    const res = await fetch(`/api/mem/search?pid=${currentReport.pid}&addr=${encodeURIComponent(addr)}&len=65536&mode=${encodeURIComponent(mode)}&q=${encodeURIComponent(q)}`);
-    const d = await res.json();
-    if (!res.ok) { $("memSearchHits").innerHTML = `<span class="muted">${esc(d.error)}</span>`; return; }
-    if (!d.hits.length) { $("memSearchHits").innerHTML = `<span class="muted">No matches in 64 KB from ${esc(d.base)}.</span>`; return; }
-    $("memSearchHits").innerHTML = `<span class="muted">${d.hits.length} hit(s):</span>` + d.hits.slice(0, 16).map(h =>
-      `<button class="pill-btn" onclick="peekHex('${esc(h.va)}')" title="${esc(h.preview)}">${esc(h.va)}</button>`
-    ).join("");
-  } catch (e) {
-    $("memSearchHits").innerHTML = `<span class="muted">Search error: ${esc(e.message)}</span>`;
-  }
-}
-
-function pageHex(delta) {
-  const cur = $("hexAddr").value.trim();
-  if (!cur) return;
-  try {
-    const next = BigInt(cur) + BigInt(delta);
-    if (next >= 0n) peekHex("0x" + next.toString(16).padStart(16, "0"));
-  } catch (_) {}
-}
-
-document.querySelectorAll("[data-rfilter]").forEach(btn => {
-  btn.addEventListener("click", () => {
-    regFilterMode = btn.dataset.rfilter;
-    document.querySelectorAll("[data-rfilter]").forEach(b => b.classList.toggle("active", b === btn));
-    renderRegionsTable();
+  setStatus("Rescanning PID " + baselineInfo.pid + " and diffing against baseline...");
+  const res = await fetch("/api/diff?pid=" + baselineInfo.pid, {
+    method: "POST",
+    headers: { "X-Kiwi-Dump-Token": CSRF }
   });
-});
+  const d = await res.json();
+  if (!res.ok) {
+    $("diffBody").innerHTML = `<span class="c-hi">${esc(d.error || "Diff failed")}</span>`;
+    return;
+  }
+  let html = `<div style="margin-bottom:8px">Baseline score: <b>${d.baseline_score}</b> -> Current score: <b>${d.current_score}</b></div>`;
+  const addSec = (title, items, fmt) => {
+    html += `<div class="form-sec-title" style="margin:10px 0 4px">${esc(title)} (${items.length})</div>`;
+    if (!items.length) html += `<div class="muted">None</div>`;
+    else html += items.map((x) => `<div class="mono" style="padding:2px 0">${fmt(x)}</div>`).join("");
+  };
+  addSec("New Executable Regions", d.new_exec_regions || [], (r) => `${hex64(r.base)}  ${fmtSz(r.size)}  ${esc(r.protect)}  ${esc(r.mem_type)}  ${esc(r.mapped_module || "[unbacked]")}`);
+  addSec("Protection Escalations", d.protect_escalations || [], (p) => `${hex64(p.base)}  ${esc(p.old_protect)} -> <span class="c-hi">${esc(p.new_protect)}</span>  ${esc(p.owner || "[unbacked]")}`);
+  addSec("New Loaded Modules", d.new_modules || [], (m) => `${hex64(m.base)}  ${esc(m.name)}  (${esc(m.path)})`);
+  addSec("New Actionable Inline Hooks", d.new_hooks || [], (h) => `${esc(h.module)} @ ${hex32(h.rva)}  ${esc(h.live_hex)}`);
+  addSec("New Suspicious Threads", d.new_suspicious_threads || [], (t) => `TID ${t.tid}  start=${hex64(t.start_address)}  ${esc(t.reason || "")}`);
+  $("diffBody").innerHTML = html;
+  setStatus("Snapshot diff complete");
+}
 
-$("procSearch").addEventListener("input", renderProcessList);
-$("chkHideProtected").addEventListener("change", renderProcessList);
-$("modFilter").addEventListener("input", renderModulesTable);
-$("regSearch").addEventListener("input", renderRegionsTable);
-$("btnRefresh").addEventListener("click", loadProcesses);
-$("btnPinBase").addEventListener("click", pinBaseline);
-$("btnRunDiff").addEventListener("click", runBaselineDiff);
-$("btnExportYara").addEventListener("click", () => exportReport("yara"));
-$("btnExportHtml").addEventListener("click", () => exportReport("html"));
-$("btnExportJson").addEventListener("click", () => exportReport("json"));
-$("btnDumpPrimary").addEventListener("click", () => dumpImage(""));
-$("btnDumpRun").addEventListener("click", () => dumpImage(""));
-$("btnDownloadPe").addEventListener("click", () => downloadArtifact(lastArtifactId, "rebuilt.exe"));
-$("btnPeekHex").addEventListener("click", () => peekHex($("hexAddr").value.trim()));
-$("btnHexPrev").addEventListener("click", () => pageHex(-(Number($("hexLen").value) || 512)));
-$("btnHexNext").addEventListener("click", () => pageHex(Number($("hexLen").value) || 512));
-$("btnHexBack").addEventListener("click", () => { if (hexHistIdx > 0) peekHex(hexHistory[--hexHistIdx], false); });
-$("btnHexFwd").addEventListener("click", () => { if (hexHistIdx < hexHistory.length - 1) peekHex(hexHistory[++hexHistIdx], false); });
-$("btnMemSearch").addEventListener("click", searchMem);
-$("hexAddr").addEventListener("keydown", (e) => { if (e.key === "Enter") peekHex($("hexAddr").value.trim()); });
-$("memSearchQ").addEventListener("keydown", (e) => { if (e.key === "Enter") searchMem(); });
-$("tracePath").addEventListener("keydown", (e) => { if (e.key === "Enter") runTrace(); });
-$("traceOep").addEventListener("keydown", (e) => { if (e.key === "Enter") runTrace(); });
-$("btnRunTrace").addEventListener("click", runTrace);
-$("btnQuit").addEventListener("click", async () => {
-  await fetch("/api/shutdown", { method: "POST", headers: { "X-Kiwi-Dump-Token": CSRF } });
-  setStatus("Server stopped.");
+async function downloadWithToken(url, fallbackName) {
+  const res = await fetch(url, { headers: { "X-Kiwi-Dump-Token": CSRF } });
+  if (!res.ok) {
+    let msg = "HTTP " + res.status;
+    try { msg = (await res.json()).error || msg; } catch {}
+    setStatus("Download failed: " + msg);
+    return;
+  }
+  const cd = res.headers.get("Content-Disposition") || "";
+  const m = cd.match(/filename="([^"]+)"/);
+  const name = m ? m[1] : fallbackName;
+  const blob = await res.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  setStatus("Exported " + name);
+}
+
+document.querySelectorAll("#mainTabs .tab").forEach((b) => {
+  b.onclick = () => switchTab(b.dataset.tab);
+});
+document.querySelectorAll(".dock-tab").forEach((b) => {
+  b.onclick = () => switchDock(b.dataset.dock);
+});
+$("btnDockToggle").onclick = () => $("workspace").classList.toggle("dock-collapsed");
+$("procFilter").oninput = renderProcessList;
+$("chkHideOs").onchange = renderProcessList;
+$("btnRefresh").onclick = () => {
+  loadProcesses();
+  if (currentReport) scanPid(currentReport.pid);
+};
+$("btnPin").onclick = pinBaseline;
+$("btnDiff").onclick = runDiff;
+$("btnYara").onclick = () => downloadWithToken("/api/report/yara", "kiwi_dump.yar");
+$("btnHtml").onclick = () => downloadWithToken("/api/report/html", "kiwi_dump.html");
+$("btnJson").onclick = () => downloadWithToken("/api/report/json", "kiwi_dump.json");
+$("btnDumpTop").onclick = () => dumpImage(null);
+$("btnRunDump").onclick = () => dumpImage(null);
+$("btnRunTrace").onclick = runTrace;
+$("btnQuit").onclick = async () => {
+  if (OFFLINE) return;
+  try { await fetch("/api/shutdown", { method: "POST", headers: { "X-Kiwi-Dump-Token": CSRF } }); } catch {}
+  setStatus("Server stopped. You can close this window.");
   window.close();
+};
+
+$("btnMemGo").onclick = () => {
+  const v = $("memAddr").value.trim();
+  if (v) loadMemory(v, true);
+};
+$("memAddr").onkeydown = (e) => { if (e.key === "Enter") $("btnMemGo").click(); };
+$("memLen").onchange = () => { const v = $("memAddr").value.trim(); if (v) loadMemory(v, false); };
+$("btnPagePrev").onclick = () => {
+  const v = $("memAddr").value.trim();
+  if (!v) return;
+  try {
+    const next = BigInt(v) >= 0x1000n ? BigInt(v) - 0x1000n : 0n;
+    loadMemory("0x" + next.toString(16).padStart(16, "0"), true);
+  } catch {}
+};
+$("btnPageNext").onclick = () => {
+  const v = $("memAddr").value.trim();
+  if (!v) return;
+  try {
+    const next = BigInt(v) + 0x1000n;
+    loadMemory("0x" + next.toString(16).padStart(16, "0"), true);
+  } catch {}
+};
+$("btnNavBack").onclick = () => {
+  if (navIdx > 0) { navIdx--; loadMemory(navHistory[navIdx], false); }
+};
+$("btnNavFwd").onclick = () => {
+  if (navIdx < navHistory.length - 1) { navIdx++; loadMemory(navHistory[navIdx], false); }
+};
+$("btnMemFind").onclick = searchMemory;
+$("memFind").onkeydown = (e) => { if (e.key === "Enter") searchMemory(); };
+
+document.addEventListener("click", (e) => {
+  const gotoEl = e.target.closest("[data-goto]");
+  if (gotoEl) {
+    switchDock("mem");
+    loadMemory(gotoEl.dataset.goto, true);
+    return;
+  }
+  const copyEl = e.target.closest("[data-copy]");
+  if (copyEl && navigator.clipboard) {
+    navigator.clipboard.writeText(copyEl.dataset.copy).catch(() => {});
+    setStatus("Copied " + copyEl.dataset.copy);
+  }
 });
 
 document.addEventListener("keydown", (e) => {
-  const tag = document.activeElement ? document.activeElement.tagName : "";
-  const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-  if (e.key === "/" && !inInput && !OFFLINE) {
+  if (e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
     e.preventDefault();
-    $("procSearch").focus();
-  } else if (e.key === "Escape" && inInput) {
-    document.activeElement.value = "";
-    document.activeElement.dispatchEvent(new Event("input"));
-    document.activeElement.blur();
-  } else if (e.altKey && e.key === "ArrowLeft" && hexHistIdx > 0) {
+    $("procFilter").focus();
+  } else if (e.key === "Escape") {
+    $("searchBar").classList.add("hidden");
+  } else if (e.altKey && e.key === "ArrowLeft") {
     e.preventDefault();
-    peekHex(hexHistory[--hexHistIdx], false);
-  } else if (e.altKey && e.key === "ArrowRight" && hexHistIdx < hexHistory.length - 1) {
+    $("btnNavBack").click();
+  } else if (e.altKey && e.key === "ArrowRight") {
     e.preventDefault();
-    peekHex(hexHistory[++hexHistIdx], false);
+    $("btnNavFwd").click();
   }
 });
 
-loadProcesses();
-if (INITIAL_REPORT) {
-  renderReport(INITIAL_REPORT);
+if (OFFLINE) {
+  $("bodyGrid").classList.add("offline");
+  $("sidebar").classList.add("hidden");
+  $("btnRefresh").classList.add("hidden");
+  $("btnPin").classList.add("hidden");
+  $("btnDiff").classList.add("hidden");
+  $("btnYara").classList.add("hidden");
+  $("btnHtml").classList.add("hidden");
+  $("btnJson").classList.add("hidden");
+  $("btnDumpTop").classList.add("hidden");
+  $("btnQuit").classList.add("hidden");
+  document.querySelector('[data-tab="unpack"]').classList.add("hidden");
+  document.querySelector('[data-tab="diff"]').classList.add("hidden");
+  $("dockMemTools").classList.add("hidden");
+  if (INITIAL_REPORT) {
+    applyReport(INITIAL_REPORT);
+    switchDock("detail");
+    setStatus("Offline snapshot loaded");
+  }
+} else {
+  loadProcesses();
+  if (INITIAL_REPORT) applyReport(INITIAL_REPORT);
 }
 </script>
 </body>

@@ -66,7 +66,9 @@ pub struct PeLayout {
     pub size_of_headers: u32,
     pub checksum: u32,
     pub checksum_offset: usize,
+    pub subsystem: u16,
     pub dll_characteristics: u16,
+    pub has_security_dir: bool,
     pub num_data_dirs: u32,
     pub data_dirs: [DataDir; 16],
     pub sections: Vec<SectionInfo>,
@@ -144,6 +146,7 @@ impl PeLayout {
         let size_of_headers = read_u32_le(data, optional_offset + 60)?;
         let checksum_offset = optional_offset + 64;
         let checksum = read_u32_le(data, checksum_offset)?;
+        let subsystem = read_u16_le(data, optional_offset + 68)?;
         let dll_characteristics = read_u16_le(data, optional_offset + 70)?;
         let declared_dirs = read_u32_le(data, num_rva_off)?.min(16);
         let max_fit_dirs = (size_of_optional_header.saturating_sub(data_dirs_offset - optional_offset) / 8) as u32;
@@ -157,6 +160,7 @@ impl PeLayout {
                 dir.size = read_u32_le(data, off + 4)?;
             }
         }
+        let has_security_dir = data_dirs[DIR_SECURITY].rva != 0 && data_dirs[DIR_SECURITY].size >= 8;
 
         let section_table_offset = optional_offset + size_of_optional_header;
         let sections_end = section_table_offset.saturating_add(usize::from(num_sections) * 40);
@@ -199,7 +203,9 @@ impl PeLayout {
             size_of_headers,
             checksum,
             checksum_offset,
+            subsystem,
             dll_characteristics,
+            has_security_dir,
             num_data_dirs,
             data_dirs,
             sections,
@@ -518,6 +524,19 @@ fn collect_dvrt_byte_mask(mapped: &[u8], layout: &PeLayout, mask: &mut HashSet<u
         return;
     }
     let struct_size = read_u32_le(mapped, lc_off).unwrap_or(0) as usize;
+    if struct_size >= 0x80 && lc_off + 0x80 <= mapped.len() {
+        for ptr_off in [0x70usize, 0x78usize] {
+            let va = read_u64_le(mapped, lc_off + ptr_off).unwrap_or(0);
+            if va >= layout.image_base {
+                let rva = (va - layout.image_base) as u32;
+                if (rva as usize) + 8 <= mapped.len() {
+                    for b in 0..8u32 {
+                        mask.insert(rva.saturating_add(b));
+                    }
+                }
+            }
+        }
+    }
     if struct_size < 0xE8 {
         return;
     }
@@ -533,16 +552,34 @@ fn collect_dvrt_byte_mask(mapped: &[u8], layout: &PeLayout, mask: &mut HashSet<u
     }
     let version = read_u32_le(mapped, tbl_rva).unwrap_or(0);
     let tbl_size = read_u32_le(mapped, tbl_rva + 4).unwrap_or(0) as usize;
-    if version != 1 || tbl_size < 16 || tbl_rva + 8 + tbl_size > mapped.len() {
+    if (version != 1 && version != 2) || tbl_size < 16 || tbl_rva + 8 + tbl_size > mapped.len() {
         return;
     }
 
     let mut cur = tbl_rva + 8;
     let tbl_end = cur + tbl_size;
-    while cur + 12 <= tbl_end {
-        let symbol = read_u64_le(mapped, cur).unwrap_or(0);
-        let blk_size = read_u32_le(mapped, cur + 8).unwrap_or(0) as usize;
-        cur += 12;
+    while cur < tbl_end {
+        let (symbol, blk_size) = if version == 1 {
+            if cur + 12 > tbl_end {
+                break;
+            }
+            let sym = read_u64_le(mapped, cur).unwrap_or(0);
+            let sz = read_u32_le(mapped, cur + 8).unwrap_or(0) as usize;
+            cur += 12;
+            (sym, sz)
+        } else {
+            if cur + 24 > tbl_end {
+                break;
+            }
+            let hdr_sz = read_u32_le(mapped, cur).unwrap_or(0) as usize;
+            let sym = read_u64_le(mapped, cur + 8).unwrap_or(0);
+            let sz = read_u32_le(mapped, cur + 20).unwrap_or(0) as usize;
+            if hdr_sz < 24 || cur + hdr_sz > tbl_end {
+                break;
+            }
+            cur += hdr_sz;
+            (sym, sz)
+        };
         if blk_size == 0 || cur + blk_size > tbl_end {
             break;
         }
@@ -569,7 +606,7 @@ fn collect_dvrt_byte_mask(mapped: &[u8], layout: &PeLayout, mask: &mut HashSet<u
                     p += sz;
                 }
             }
-            4 | 5 => {
+            4 | 5 | 8 => {
                 let mut p = cur;
                 while p + 8 <= blk_end {
                     let page_rva = read_u32_le(mapped, p).unwrap_or(0);
@@ -582,7 +619,7 @@ fn collect_dvrt_byte_mask(mapped: &[u8], layout: &PeLayout, mask: &mut HashSet<u
                         let entry = read_u16_le(mapped, e).unwrap_or(0);
                         let off = u32::from(entry & 0x0FFF);
                         let rva = page_rva.saturating_add(off);
-                        for b in 0..6u32 {
+                        for b in 0..8u32 {
                             mask.insert(rva.saturating_add(b));
                         }
                         e += 2;

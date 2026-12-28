@@ -42,6 +42,8 @@ pub struct LoadedModule {
     pub base: u64,
     pub size: u32,
     pub entry_point: u64,
+    #[serde(default)]
+    pub signed_hint: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -63,6 +65,8 @@ pub struct ThreadFinding {
     pub current_rip: Option<u64>,
     pub owner_module: Option<String>,
     pub start_symbol: Option<String>,
+    #[serde(default)]
+    pub rip_symbol: Option<String>,
     pub suspicious: bool,
     pub reason: Option<String>,
 }
@@ -79,6 +83,12 @@ pub struct HookDiff {
     pub disk_disasm: Vec<String>,
     pub live_disasm: Vec<String>,
     pub export_hint: Option<String>,
+    #[serde(default)]
+    pub classification: String,
+    #[serde(default)]
+    pub detour_target: Option<u64>,
+    #[serde(default)]
+    pub detour_owner: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +129,8 @@ pub struct ScanSummary {
     pub unlinked_modules: usize,
     pub high_severity: usize,
     pub medium_severity: usize,
+    #[serde(default)]
+    pub runtime_noise: usize,
     pub risk_score: u32,
     pub verdict: String,
 }
@@ -129,6 +141,8 @@ pub struct ScanReport {
     pub process_name: String,
     pub process_path: Option<String>,
     pub arch: String,
+    #[serde(default)]
+    pub runtime_tags: Vec<String>,
     pub scanned_at_unix: u64,
     pub mitigations: ProcessMitigations,
     pub summary: ScanSummary,
@@ -169,6 +183,8 @@ pub struct DumpSummary {
     pub pe_lens: Option<PeLensSummary>,
     pub notes: Vec<String>,
     pub trigger_reason: Option<String>,
+    #[serde(default)]
+    pub trace_events: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

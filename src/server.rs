@@ -465,6 +465,7 @@ fn handle_connection(
                         pe_lens: rebuilt.pe_lens,
                         notes: rebuilt.notes,
                         trigger_reason: None,
+                        trace_events: Vec::new(),
                     };
                     let body = serde_json::to_vec(&summary).unwrap_or_else(|_| b"{}".to_vec());
                     write_response(&mut stream, 200, "OK", "application/json", &body);
@@ -476,6 +477,7 @@ fn handle_connection(
             #[derive(serde::Deserialize)]
             struct TraceReq {
                 path: String,
+                args: Option<String>,
                 mode: Option<String>,
                 oep: Option<String>,
                 compact: Option<bool>,
@@ -507,6 +509,7 @@ fn handle_connection(
                 mode,
                 rebuild_iat: req.rebuild_iat.unwrap_or(true),
                 timeout_ms: req.timeout_ms.unwrap_or(8000).clamp(1000, 60_000),
+                args: req.args.filter(|s| !s.trim().is_empty()),
                 rebuild: RebuildOptions {
                     compact: req.compact.unwrap_or(false),
                     ..RebuildOptions::default()
@@ -542,6 +545,7 @@ fn handle_connection(
                         pe_lens: out.rebuilt.pe_lens,
                         notes: out.rebuilt.notes,
                         trigger_reason: Some(out.trigger_reason),
+                        trace_events: out.trace_events,
                     };
                     let body = serde_json::to_vec(&summary).unwrap_or_else(|_| b"{}".to_vec());
                     write_response(&mut stream, 200, "OK", "application/json", &body);

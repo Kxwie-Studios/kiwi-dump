@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::iat::{scan_iat_thunks_with_oep, DiscoveredIat, ExportIndex};
@@ -14,10 +15,232 @@ use crate::{
     HookDiff, IatHookFinding, LoadedModule, ScanReport, ScanSummary, ThreadFinding,
 };
 
+fn detect_process_runtimes(modules: &[LoadedModule]) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    let mut push_tag = |tag: &str| {
+        if !tags.iter().any(|t| t == tag) {
+            tags.push(tag.to_string());
+        }
+    };
+
+    for m in modules {
+        let low = m.name.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "clr.dll" | "coreclr.dll" | "clrjit.dll" | "mscorjit.dll" | "mscorwks.dll"
+        ) {
+            push_tag("CLR");
+        } else if matches!(
+            low.as_str(),
+            "chakra.dll" | "jscript9.dll" | "jscript9legacy.dll"
+        ) {
+            push_tag("Chakra");
+        } else if matches!(
+            low.as_str(),
+            "chrome.dll" | "msedge.dll" | "libcef.dll" | "node.exe" | "v8.dll"
+        ) {
+            push_tag("V8");
+        } else if low == "jvm.dll" {
+            push_tag("JVM");
+        } else if matches!(
+            low.as_str(),
+            "d3d10warp.dll"
+                | "microsoft.internal.warppal.dll"
+                | "d3dcompiler_47.dll"
+                | "nvoglv64.dll"
+                | "atio6axx.dll"
+                | "amdxc64.dll"
+        ) {
+            push_tag("ShaderJIT");
+        } else if low == "atlthunk.dll" {
+            push_tag("ATL");
+        }
+    }
+
+    if tags.is_empty() {
+        tags.push("Native".to_string());
+    }
+    tags
+}
+
+fn has_jit_runtime(tags: &[String]) -> bool {
+    tags.iter()
+        .any(|t| matches!(t.as_str(), "CLR" | "Chakra" | "V8" | "JVM" | "ShaderJIT"))
+}
+
+fn has_managed_exec_runtime(tags: &[String]) -> bool {
+    tags.iter()
+        .any(|t| matches!(t.as_str(), "CLR" | "Chakra" | "V8" | "JVM"))
+}
+
+fn check_disk_security_dir(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut hdr = vec![0u8; 4096];
+    let Ok(n) = f.read(&mut hdr) else {
+        return false;
+    };
+    hdr.truncate(n);
+    PeLayout::parse(&hdr).map(|l| l.has_security_dir).unwrap_or(false)
+}
+
+fn detect_shellcode_indicators(sample: &[u8], ioc_strings: &[String]) -> Option<&'static str> {
+    if sample
+        .windows(9)
+        .any(|w| w == [0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00])
+        || sample.windows(4).any(|w| w == [0x65, 0x48, 0x8B, 0x40] || w == [0x65, 0x48, 0x8B, 0x52])
+    {
+        return Some("Direct PEB walk via gs:[0x60]");
+    }
+    let has_syscall = sample.windows(4).any(|w| {
+        (w[0] == 0x4C && w[1] == 0x8B && w[2] == 0xD1)
+            || (w[0] == 0x0F && w[1] == 0x05 && w[2] == 0xC3)
+    });
+    if has_syscall && !ioc_strings.is_empty() {
+        return Some("Direct syscall stub with embedded IOC strings");
+    }
+    let has_net_ioc = ioc_strings.iter().any(|s| {
+        let low = s.to_ascii_lowercase();
+        low.contains("http://") || low.contains("https://") || low.contains("powershell")
+    });
+    let has_loader_ioc = ioc_strings.iter().any(|s| {
+        let low = s.to_ascii_lowercase();
+        low.contains("virtualalloc") || low.contains("loadlibrary") || low.contains("ntallocate")
+    });
+    if has_net_ioc && has_loader_ioc {
+        return Some("Network and loader IOC strings inside unbacked code");
+    }
+    None
+}
+
+fn decode_detour_target(
+    live_bytes: &[u8],
+    run_start: usize,
+    va: u64,
+    is_64: bool,
+) -> (Option<u64>, bool) {
+    let slice = &live_bytes[run_start..live_bytes.len().min(run_start + 16)];
+    if slice.is_empty() {
+        return (None, false);
+    }
+    let b0 = slice[0];
+    if (b0 == 0xE9 || b0 == 0xE8) && slice.len() >= 5 {
+        let rel = i32::from_le_bytes([slice[1], slice[2], slice[3], slice[4]]) as i64;
+        let target = va.wrapping_add(5).wrapping_add(rel as u64);
+        return (Some(target), false);
+    }
+    if b0 == 0xEB && slice.len() >= 2 {
+        let rel = (slice[1] as i8) as i64;
+        let target = va.wrapping_add(2).wrapping_add(rel as u64);
+        return (Some(target), false);
+    }
+    if b0 == 0xFF && slice.len() >= 6 && (slice[1] == 0x25 || slice[1] == 0x15) && is_64 {
+        let disp = i32::from_le_bytes([slice[2], slice[3], slice[4], slice[5]]) as i64;
+        let ptr_rva = (run_start as i64).wrapping_add(6).wrapping_add(disp);
+        if ptr_rva >= 0 && (ptr_rva as usize) + 8 <= live_bytes.len() {
+            if let Ok(target) = read_u64_le(live_bytes, ptr_rva as usize) {
+                return (Some(target), false);
+            }
+        }
+    }
+    if is_64 && slice.len() >= 12 {
+        if slice[0] == 0x48
+            && slice[1] == 0xB8
+            && slice[10] == 0xFF
+            && (slice[11] == 0xE0 || slice[11] == 0xD0)
+        {
+            if let Ok(target) = read_u64_le(slice, 2) {
+                return (Some(target), false);
+            }
+        }
+        if slice[0] == 0x49
+            && slice[1] == 0xBA
+            && slice.len() >= 13
+            && slice[10] == 0x41
+            && slice[11] == 0xFF
+            && (slice[12] == 0xE2 || slice[12] == 0xD2)
+        {
+            if let Ok(target) = read_u64_le(slice, 2) {
+                return (Some(target), false);
+            }
+        }
+    }
+    if slice.len() >= 6 && slice[0] == 0x68 && slice[5] == 0xC3 {
+        let imm = u32::from_le_bytes([slice[1], slice[2], slice[3], slice[4]]);
+        return (Some(u64::from(imm)), false);
+    }
+    let is_ret_patch = b0 == 0xC3
+        || (slice.len() >= 3 && (slice[0] == 0x31 || slice[0] == 0x33) && slice[1] == 0xC0 && slice[2] == 0xC3)
+        || (slice.len() >= 6 && slice[0] == 0xB8 && slice[5] == 0xC3);
+    (None, is_ret_patch)
+}
+
+fn is_clr_runtime_module(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "clr.dll" | "coreclr.dll" | "mscorwks.dll" | "clrjit.dll"
+    ) || lower_name.ends_with(".ni.dll")
+}
+
+fn is_benign_clr_self_patch(
+    lower_mod: &str,
+    live_slice: &[u8],
+    len: usize,
+    export_hint: Option<&str>,
+    detour_target: Option<u64>,
+    mod_base: u64,
+    mod_end: u64,
+) -> bool {
+    if !is_clr_runtime_module(lower_mod) {
+        return false;
+    }
+    if let Some(target) = detour_target {
+        if target < mod_base || target >= mod_end {
+            return false;
+        }
+    }
+    if export_hint.is_some_and(|e| !e.contains('+')) {
+        return false;
+    }
+    if len <= 2 {
+        return true;
+    }
+    if live_slice.len() >= 9 && live_slice[0] == 0x65 && live_slice[1] == 0x48 && live_slice[2] == 0x8B {
+        return true;
+    }
+    if live_slice.windows(2).any(|w| w == [0x48, 0xB8])
+        && !live_slice.windows(2).any(|w| w == [0xFF, 0xE0] || w == [0xFF, 0xD0])
+    {
+        return true;
+    }
+    if live_slice.len() >= 4
+        && (live_slice[0] == 0x0F && live_slice[1] == 0x1F
+            || live_slice.windows(2).any(|w| w == [0xF3, 0xC3]))
+    {
+        return true;
+    }
+    if lower_mod.ends_with(".ni.dll") {
+        return true;
+    }
+    false
+}
+
 pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
     let proc = LiveProcess::open_for_read(pid)?;
     let is_64 = proc.is_64();
-    let modules = proc.list_modules();
+    let mut modules = proc.list_modules();
+    for m in &mut modules {
+        m.signed_hint = check_disk_security_dir(&m.path);
+    }
+    let runtime_tags = detect_process_runtimes(&modules);
+    let has_jit = has_jit_runtime(&runtime_tags);
+    let has_managed = has_managed_exec_runtime(&runtime_tags);
+    let has_atl = runtime_tags.iter().any(|t| t == "ATL");
+
     let regions = proc.query_regions_with_modules(&modules);
     let mitigations = proc.query_mitigations();
 
@@ -27,23 +250,15 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
     let mut anomalies = Vec::new();
     let mut hook_diffs = Vec::new();
     let mut iat_hooks = Vec::new();
+    let mut runtime_noise = 0usize;
 
     for (idx, m) in modules.iter().enumerate() {
         export_index.register_module_span(&m.name, m.base, m.size);
-        let probe_len = (m.size as usize).min(24 * 1024 * 1024);
-        let live_img = proc.read_bytes(m.base, probe_len);
-
-        if let Ok(layout) = PeLayout::parse(&live_img) {
-            export_index.add_module_exports(&m.name, m.base, &live_img, true);
-            let exps = parse_exports(&live_img, &layout, true, &m.name);
-            let mut pairs: Vec<(u32, String)> = exps
-                .into_iter()
-                .filter(|e| e.forwarder.is_none())
-                .map(|e| (e.rva, e.name.unwrap_or_else(|| format!("#{}", e.ordinal))))
-                .collect();
-            pairs.sort_by_key(|(rva, _)| *rva);
-            module_export_rvas.insert(m.name.to_ascii_lowercase(), pairs);
-        } else if m.size >= 0x1000 && !m.path.is_empty() {
+        if m.size == 0 || m.size > 32 * 1024 * 1024 {
+            continue;
+        }
+        let live_img = proc.read_bytes(m.base, m.size as usize);
+        if live_img.len() >= 0x200 && live_img[..0x200].iter().all(|&b| b == 0) {
             anomalies.push(Anomaly {
                 severity: "HIGH".to_string(),
                 kind: "WIPED_MODULE_HEADER".to_string(),
@@ -51,17 +266,25 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                 size: u64::from(m.size),
                 module: Some(m.name.clone()),
                 entropy: None,
-                summary: format!(
-                    "Loaded module {} has a missing or wiped MZ/PE header in live memory",
-                    m.name
-                ),
-                details: format!("Disk path: {}", m.path),
+                summary: format!("Loaded module {} has a zeroed PE header in memory", m.name),
+                details: format!("Base 0x{:016x}, path {}", m.base, m.path),
                 disasm_preview: Vec::new(),
                 ioc_strings: Vec::new(),
-                sample_hex: Some(format_hex_bytes(&live_img[..live_img.len().min(32)])),
+                sample_hex: None,
             });
+            continue;
         }
-
+        export_index.add_module_exports(&m.name, m.base, &live_img, true);
+        if let Ok(layout) = PeLayout::parse(&live_img) {
+            let mut pairs: Vec<(u32, String)> =
+                parse_exports(&live_img, &layout, true, &m.name)
+                    .into_iter()
+                    .filter(|e| e.forwarder.is_none())
+                    .map(|e| (e.rva, e.name.unwrap_or_else(|| format!("#{}", e.ordinal))))
+                    .collect();
+            pairs.sort_by_key(|(rva, _)| *rva);
+            module_export_rvas.insert(m.name.to_ascii_lowercase(), pairs);
+        }
         if idx == 0 || m.size <= 16 * 1024 * 1024 {
             cached_live_modules.insert(m.base, live_img);
         }
@@ -124,6 +347,7 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
             let has_mz_pe = detect_pe_header(&sample);
             let has_nonzero = sample.iter().any(|&b| b != 0);
             let ioc_strings = extract_region_strings(&sample, 8);
+            let shellcode_hit = detect_shellcode_indicators(&sample, &ioc_strings);
             let disasm_offset = find_code_start_offset(&sample, has_mz_pe);
             let code_slice = if has_nonzero && disasm_offset < sample.len() {
                 &sample[disasm_offset..sample.len().min(disasm_offset + 64)]
@@ -184,6 +408,57 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                     disasm_preview,
                     ioc_strings,
                     sample_hex,
+                });
+            } else if let Some(sc_reason) = shellcode_hit {
+                anomalies.push(Anomaly {
+                    severity: "HIGH".to_string(),
+                    kind: "SHELLCODE_INDICATOR".to_string(),
+                    address: reg.base,
+                    size: reg.size,
+                    module: None,
+                    entropy: Some(ent),
+                    summary: format!("{sc_reason} in unbacked {} {} ({} KB)", reg.mem_type, reg.protect, (reg.size / 1024).max(1)),
+                    details: format!("Base 0x{:016x}, entropy {:.3}", reg.base, ent),
+                    disasm_preview,
+                    ioc_strings,
+                    sample_hex,
+                });
+            } else if has_atl && !reg.writable && reg.size <= 4096 && ent < 1.8 {
+                runtime_noise += 1;
+                anomalies.push(Anomaly {
+                    severity: "INFO".to_string(),
+                    kind: "ATL_THUNK_PAGE".to_string(),
+                    address: reg.base,
+                    size: reg.size,
+                    module: Some("atlthunk.dll".to_string()),
+                    entropy: Some(ent),
+                    summary: format!("ATL WndProc thunk page (4 KB, entropy {:.2})", ent),
+                    details: format!("Base 0x{:016x}, expected in processes loading atlthunk.dll", reg.base),
+                    disasm_preview,
+                    ioc_strings: Vec::new(),
+                    sample_hex: None,
+                });
+            } else if has_jit {
+                runtime_noise += 1;
+                let rt_label = runtime_tags.join("/");
+                anomalies.push(Anomaly {
+                    severity: "INFO".to_string(),
+                    kind: "JIT_CODE_HEAP".to_string(),
+                    address: reg.base,
+                    size: reg.size,
+                    module: Some(rt_label.clone()),
+                    entropy: Some(ent),
+                    summary: format!(
+                        "{rt_label} JIT executable heap ({} {}, {} KB, entropy {:.2})",
+                        reg.mem_type,
+                        reg.protect,
+                        (reg.size / 1024).max(1),
+                        ent
+                    ),
+                    details: format!("Base 0x{:016x}, classified as runtime JIT allocation", reg.base),
+                    disasm_preview,
+                    ioc_strings: Vec::new(),
+                    sample_hex: None,
                 });
             } else if reg.writable && has_nonzero {
                 anomalies.push(Anomaly {
@@ -255,23 +530,50 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                 });
             }
         } else if reg.executable && reg.writable && reg.mem_type == "IMAGE" {
-            anomalies.push(Anomaly {
-                severity: "MEDIUM".to_string(),
-                kind: "IMAGE_RWX_SECTION".to_string(),
-                address: reg.base,
-                size: reg.size,
-                module: reg.mapped_module.clone(),
-                entropy: None,
-                summary: format!(
-                    "Mapped image {} has writable executable memory ({})",
-                    reg.mapped_module.as_deref().unwrap_or("unknown"),
-                    reg.protect
-                ),
-                details: format!("Base 0x{:016x}, size 0x{:x}", reg.base, reg.size),
-                disasm_preview: Vec::new(),
-                ioc_strings: Vec::new(),
-                sample_hex: None,
-            });
+            let mod_lower = reg
+                .mapped_module
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if is_clr_runtime_module(&mod_lower) && reg.size <= 0x4000 {
+                runtime_noise += 1;
+                anomalies.push(Anomaly {
+                    severity: "INFO".to_string(),
+                    kind: "RUNTIME_RWX_PAGE".to_string(),
+                    address: reg.base,
+                    size: reg.size,
+                    module: reg.mapped_module.clone(),
+                    entropy: None,
+                    summary: format!(
+                        "{} self-patching write-barrier page ({}, {} KB)",
+                        reg.mapped_module.as_deref().unwrap_or("clr.dll"),
+                        reg.protect,
+                        (reg.size / 1024).max(1)
+                    ),
+                    details: format!("Base 0x{:016x}, expected CLR write-barrier hotpatch page", reg.base),
+                    disasm_preview: Vec::new(),
+                    ioc_strings: Vec::new(),
+                    sample_hex: None,
+                });
+            } else {
+                anomalies.push(Anomaly {
+                    severity: "MEDIUM".to_string(),
+                    kind: "IMAGE_RWX_SECTION".to_string(),
+                    address: reg.base,
+                    size: reg.size,
+                    module: reg.mapped_module.clone(),
+                    entropy: None,
+                    summary: format!(
+                        "Mapped image {} has writable executable memory ({})",
+                        reg.mapped_module.as_deref().unwrap_or("unknown"),
+                        reg.protect
+                    ),
+                    details: format!("Base 0x{:016x}, size 0x{:x}", reg.base, reg.size),
+                    disasm_preview: Vec::new(),
+                    ioc_strings: Vec::new(),
+                    sample_hex: None,
+                });
+            }
         }
     }
 
@@ -305,6 +607,10 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
             continue;
         };
 
+        if disk_layout.subsystem == 1 {
+            continue;
+        }
+
         let live_bytes = cached_live_modules
             .remove(&m.base)
             .unwrap_or_else(|| proc.read_bytes(m.base, m.size as usize));
@@ -312,62 +618,68 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
         let iat_mask = collect_iat_byte_mask(&disk_mapped, &disk_layout);
         let exp_lookup = module_export_rvas.get(&lower);
 
-        let (module_diffs, total_patched_bytes) = diff_executable_sections(
-            m,
-            &disk_layout,
-            &disk_mapped,
-            &live_bytes,
-            &iat_mask,
-            exp_lookup,
-        );
+        let (module_diffs, actionable_bytes, actionable_count, noise_count) =
+            diff_executable_sections(
+                m,
+                &disk_layout,
+                &disk_mapped,
+                &live_bytes,
+                &iat_mask,
+                exp_lookup,
+                &export_index,
+            );
+        runtime_noise += noise_count;
 
-        if total_patched_bytes >= 256 {
+        if actionable_bytes >= 256 {
+            let first = module_diffs
+                .iter()
+                .find(|d| d.classification != "RUNTIME_SELF_PATCH")
+                .or_else(|| module_diffs.first());
             anomalies.push(Anomaly {
                 severity: "HIGH".to_string(),
                 kind: "PROCESS_HOLLOWING_OR_STOMPING".to_string(),
                 address: m.base,
-                size: total_patched_bytes as u64,
+                size: actionable_bytes as u64,
                 module: Some(m.name.clone()),
                 entropy: None,
                 summary: format!(
                     "{} has {} modified code bytes across {} patches compared to disk",
-                    m.name,
-                    total_patched_bytes,
-                    module_diffs.len()
+                    m.name, actionable_bytes, actionable_count
                 ),
                 details: format!("Disk image: {}", m.path),
-                disasm_preview: module_diffs
-                    .first()
-                    .map(|d| d.live_disasm.clone())
-                    .unwrap_or_default(),
+                disasm_preview: first.map(|d| d.live_disasm.clone()).unwrap_or_default(),
                 ioc_strings: Vec::new(),
-                sample_hex: module_diffs.first().map(|d| d.live_hex.clone()),
+                sample_hex: first.map(|d| d.live_hex.clone()),
             });
-        } else if !module_diffs.is_empty() {
+        } else if actionable_count > 0 {
+            let first = module_diffs
+                .iter()
+                .find(|d| d.classification != "RUNTIME_SELF_PATCH")
+                .unwrap_or(&module_diffs[0]);
+            let target_note = first
+                .detour_owner
+                .as_deref()
+                .map(|o| format!(" -> {o}"))
+                .unwrap_or_default();
             anomalies.push(Anomaly {
                 severity: "HIGH".to_string(),
                 kind: "INLINE_CODE_HOOK".to_string(),
-                address: module_diffs[0].va,
-                size: total_patched_bytes as u64,
+                address: first.va,
+                size: actionable_bytes as u64,
                 module: Some(m.name.clone()),
                 entropy: None,
                 summary: format!(
-                    "{} has {} inline code modification(s) ({} bytes) vs on-disk PE",
-                    m.name,
-                    module_diffs.len(),
-                    total_patched_bytes
+                    "{} has {} inline code hook(s) ({} bytes){target_note}",
+                    m.name, actionable_count, actionable_bytes
                 ),
                 details: format!(
                     "RVA 0x{:08x} ({})",
-                    module_diffs[0].rva,
-                    module_diffs[0]
-                        .export_hint
-                        .as_deref()
-                        .unwrap_or(&module_diffs[0].section)
+                    first.rva,
+                    first.export_hint.as_deref().unwrap_or(&first.section)
                 ),
-                disasm_preview: module_diffs[0].live_disasm.clone(),
+                disasm_preview: first.live_disasm.clone(),
                 ioc_strings: Vec::new(),
-                sample_hex: Some(module_diffs[0].live_hex.clone()),
+                sample_hex: Some(first.live_hex.clone()),
             });
         }
         hook_diffs.extend(module_diffs);
@@ -413,9 +725,27 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
             export_index
                 .resolve(rt.start_address)
                 .map(|e| format!("{}!{}", e.dll_name, e.display_api()))
+                .or_else(|| {
+                    export_index.module_for_va(rt.start_address).map(|m| {
+                        format!("{}+0x{:x}", m.name, rt.start_address.saturating_sub(m.base))
+                    })
+                })
         } else {
             None
         };
+        let rip_symbol = rt.current_rip.and_then(|rip| {
+            if rip == 0 {
+                return None;
+            }
+            export_index
+                .resolve(rip)
+                .map(|e| format!("{}!{}", e.dll_name, e.display_api()))
+                .or_else(|| {
+                    export_index
+                        .module_for_va(rip)
+                        .map(|m| format!("{}+0x{:x}", m.name, rip.saturating_sub(m.base)))
+                })
+        });
         let rip_unbacked = rt
             .current_rip
             .is_some_and(|rip| rip != 0 && export_index.module_for_va(rip).is_none());
@@ -426,7 +756,7 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
         if rt.start_address != 0 && owner.is_none() {
             suspicious = true;
             reason = Some("Thread start address is outside any mapped image module".to_string());
-        } else if rip_unbacked {
+        } else if rip_unbacked && !has_managed {
             suspicious = true;
             reason = Some(format!(
                 "Active RIP 0x{:016x} is executing outside any mapped image module",
@@ -480,16 +810,21 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
             current_rip: rt.current_rip,
             owner_module: owner,
             start_symbol,
+            rip_symbol,
             suspicious,
             reason,
         });
     }
 
+    let actionable_hooks = hook_diffs
+        .iter()
+        .filter(|h| h.classification != "RUNTIME_SELF_PATCH")
+        .count();
     let high_severity = anomalies.iter().filter(|a| a.severity == "HIGH").count();
     let medium_severity = anomalies.iter().filter(|a| a.severity == "MEDIUM").count();
-    let risk_score = (high_severity as u32 * 30
-        + medium_severity as u32 * 12
-        + (hook_diffs.len().min(5) as u32) * 8)
+    let risk_score = (high_severity as u32 * 35
+        + medium_severity as u32 * 15
+        + (actionable_hooks.min(4) as u32) * 8)
         .min(100);
     let verdict = if risk_score >= 60 {
         "Suspicious"
@@ -510,6 +845,7 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
         process_name: proc.name().to_string(),
         process_path: proc.path().map(ToString::to_string),
         arch: proc.arch().to_string(),
+        runtime_tags,
         scanned_at_unix,
         mitigations,
         summary: ScanSummary {
@@ -517,12 +853,13 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
             executable_regions,
             unbacked_exec_regions,
             rwx_regions,
-            inline_hooks: hook_diffs.len(),
+            inline_hooks: actionable_hooks,
             iat_hooks: iat_hooks.len(),
             suspicious_threads,
             unlinked_modules,
             high_severity,
             medium_severity,
+            runtime_noise,
             risk_score,
             verdict,
         },
@@ -676,10 +1013,15 @@ fn diff_executable_sections(
     live_bytes: &[u8],
     iat_mask: &HashSet<u32>,
     export_rvas: Option<&Vec<(u32, String)>>,
-) -> (Vec<HookDiff>, usize) {
+    export_index: &ExportIndex,
+) -> (Vec<HookDiff>, usize, usize, usize) {
     let mut diffs = Vec::new();
-    let mut total_patched_bytes = 0usize;
+    let mut actionable_bytes = 0usize;
+    let mut actionable_count = 0usize;
+    let mut noise_count = 0usize;
     let max_diffs_per_module = 32usize;
+    let lower_mod = module.name.to_ascii_lowercase();
+    let mod_end = module.base.saturating_add(u64::from(module.size));
 
     for sec in &layout.sections {
         if !sec.is_executable() {
@@ -723,9 +1065,45 @@ fn diff_executable_sections(
                 }
 
                 let len = run_end - run_start;
-                total_patched_bytes += len;
+                let va = module.base.saturating_add(u64::from(rva));
+                let export_hint = export_rvas.and_then(|pairs| find_nearest_export(pairs, rva));
+                let (detour_target, is_ret_patch) =
+                    decode_detour_target(live_bytes, run_start, va, layout.is_pe64);
+
+                let detour_owner = detour_target.map(|t| {
+                    if let Some(exp) = export_index.resolve(t) {
+                        format!("{}!{}", exp.dll_name, exp.display_api())
+                    } else if let Some(m) = export_index.module_for_va(t) {
+                        format!("{}+0x{:x}", m.name, t.saturating_sub(m.base))
+                    } else {
+                        format!("UNBACKED 0x{t:016x}")
+                    }
+                });
+
+                let benign_self = is_benign_clr_self_patch(
+                    &lower_mod,
+                    &live_bytes[run_start..run_end],
+                    len,
+                    export_hint.as_deref(),
+                    detour_target,
+                    module.base,
+                    mod_end,
+                );
+
+                let classification = if benign_self {
+                    noise_count += 1;
+                    "RUNTIME_SELF_PATCH".to_string()
+                } else {
+                    actionable_bytes += len;
+                    actionable_count += 1;
+                    if detour_target.is_some() || is_ret_patch {
+                        "DETOUR".to_string()
+                    } else {
+                        "PATCH".to_string()
+                    }
+                };
+
                 if diffs.len() < max_diffs_per_module {
-                    let va = module.base.saturating_add(u64::from(rva));
                     let disasm_end = run_start.saturating_add(len.max(16)).min(end);
                     let disk_disasm = disassemble_compact(
                         &disk_mapped[run_start..disasm_end],
@@ -740,7 +1118,6 @@ fn diff_executable_sections(
                         4,
                     );
 
-                    let export_hint = export_rvas.and_then(|pairs| find_nearest_export(pairs, rva));
                     diffs.push(HookDiff {
                         module: module.name.clone(),
                         section: sec.name.clone(),
@@ -752,6 +1129,9 @@ fn diff_executable_sections(
                         disk_disasm,
                         live_disasm,
                         export_hint,
+                        classification,
+                        detour_target,
+                        detour_owner,
                     });
                 }
                 i = run_end;
@@ -760,7 +1140,7 @@ fn diff_executable_sections(
             }
         }
     }
-    (diffs, total_patched_bytes)
+    (diffs, actionable_bytes, actionable_count, noise_count)
 }
 
 fn find_nearest_export(sorted: &[(u32, String)], rva: u32) -> Option<String> {

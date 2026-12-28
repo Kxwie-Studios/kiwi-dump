@@ -405,6 +405,7 @@ mod imp {
                 base: info.lpBaseOfDll as u64,
                 size: info.SizeOfImage,
                 entry_point: info.EntryPoint as u64,
+                signed_hint: false,
             });
         }
         out

@@ -163,6 +163,7 @@ fn yara_rule_generator_wildcards_rip_relative_x64_and_emits_iocs() {
         process_name: "sample-test.exe".to_string(),
         process_path: None,
         arch: "x86_64".to_string(),
+        runtime_tags: vec!["Native".to_string()],
         scanned_at_unix: 1_700_000_000,
         mitigations: ProcessMitigations::default(),
         summary: ScanSummary {
@@ -176,6 +177,7 @@ fn yara_rule_generator_wildcards_rip_relative_x64_and_emits_iocs() {
             unlinked_modules: 0,
             high_severity: 1,
             medium_severity: 0,
+            runtime_noise: 0,
             risk_score: 75,
             verdict: "HIGH".to_string(),
         },
@@ -206,6 +208,9 @@ fn yara_rule_generator_wildcards_rip_relative_x64_and_emits_iocs() {
             disk_disasm: vec!["mov [rsp+8], rbx".to_string()],
             live_disasm: vec!["jmp 0x7ffb21224549".to_string()],
             export_hint: Some("CreateFileW".to_string()),
+            classification: "DETOUR".to_string(),
+            detour_target: Some(0x7FFB_2122_4549),
+            detour_owner: Some("UNBACKED 0x00007ffb21224549".to_string()),
         }],
         iat_hooks: Vec::new(),
     };
@@ -224,6 +229,7 @@ fn snapshot_diff_detects_new_exec_escalation_and_hooks() {
         process_name: "target.exe".to_string(),
         process_path: None,
         arch: "x86_64".to_string(),
+        runtime_tags: vec!["Native".to_string()],
         scanned_at_unix: 1000,
         mitigations: ProcessMitigations::default(),
         summary: ScanSummary {
@@ -237,6 +243,7 @@ fn snapshot_diff_detects_new_exec_escalation_and_hooks() {
             unlinked_modules: 0,
             high_severity: 0,
             medium_severity: 0,
+            runtime_noise: 0,
             risk_score: 0,
             verdict: "CLEAN".to_string(),
         },
@@ -278,6 +285,7 @@ fn snapshot_diff_detects_new_exec_escalation_and_hooks() {
         current_rip: Some(0x3000_0040),
         owner_module: None,
         start_symbol: None,
+        rip_symbol: None,
         suspicious: true,
         reason: Some("Start address in unbacked region".to_string()),
     });
@@ -424,6 +432,7 @@ fn live_windows_trace_ep_dumps_and_rebuilds_real_pe_with_pe_lens() {
         mode: TraceMode::EntryPoint,
         rebuild_iat: true,
         timeout_ms: 8000,
+        args: None,
         rebuild: RebuildOptions::default(),
     };
 
@@ -510,6 +519,8 @@ fn live_windows_self_scan_detects_inline_code_hook_diff() {
     });
 
     assert!(matched.is_some());
+    assert_eq!(matched.unwrap().classification, "DETOUR");
+    assert!(matched.unwrap().detour_target.is_some());
     assert!(
         matched.unwrap().live_disasm.iter().any(|l| l.starts_with("jmp ")),
         "hook diff should include live x86_64 disassembly of the E9 jmp"

@@ -48,7 +48,7 @@ USAGE:
   kiwi-dump ps [--json]                      List inspectable processes
   kiwi-dump scan <pid> [--json] [--html report.html] [--yara rule.yar]
   kiwi-dump dump <pid> [--base 0x...] [--oep 0x...] [--compact] [--no-iat] [--json] --out dumped.exe
-  kiwi-dump trace <sample.exe> [--mode ep|oep] [--oep 0x...] [--compact] [--no-iat] [--timeout-ms N] [--json] --out unpacked.exe
+  kiwi-dump trace <sample.exe> [--args \"...\"] [--mode ep|oep] [--oep 0x...] [--compact] [--no-iat] [--timeout-ms N] [--json] --out unpacked.exe
   kiwi-dump rebuild <raw_mem.bin> [--oep 0x...] [--compact] [--json] --out fixed.exe",
         env!("CARGO_PKG_VERSION")
     );
@@ -200,10 +200,16 @@ fn cmd_scan(args: &[String]) {
                 let s = &report.summary;
                 let m = &report.mitigations;
                 println!(
-                    "Process     : {} (PID {}, {})",
-                    report.process_name, report.pid, report.arch
+                    "Process     : {} (PID {}, {}, runtime={})",
+                    report.process_name,
+                    report.pid,
+                    report.arch,
+                    report.runtime_tags.join("/")
                 );
-                println!("Verdict     : {} ({}/100)", s.verdict, s.risk_score);
+                println!(
+                    "Verdict     : {} ({}/100, {} high, {} medium, {} runtime/info)",
+                    s.verdict, s.risk_score, s.high_severity, s.medium_severity, s.runtime_noise
+                );
                 println!(
                     "Mitigations : DEP={} ASLR={} HighEnt={} CFG={} ACG={} CIG={}",
                     m.dep_enabled,
@@ -222,25 +228,36 @@ fn cmd_scan(args: &[String]) {
                     s.unlinked_modules
                 );
                 println!(
-                    "Hooks/Thr   : {} inline diffs, {} IAT detours, {} suspicious threads ({} total)",
+                    "Hooks/Thr   : {} inline hooks, {} IAT detours, {} suspicious threads ({} total)",
                     s.inline_hooks,
                     s.iat_hooks,
                     s.suspicious_threads,
                     report.threads.len()
                 );
-                for a in &report.anomalies {
+                for a in report.anomalies.iter().filter(|a| a.severity != "INFO") {
                     println!(
                         "  [{}] {:<28} 0x{:016x}  {}",
                         a.severity, a.kind, a.address, a.summary
                     );
                 }
-                for d in &report.hook_diffs {
+                for d in report
+                    .hook_diffs
+                    .iter()
+                    .filter(|d| d.classification != "RUNTIME_SELF_PATCH")
+                {
+                    let tgt = d
+                        .detour_owner
+                        .as_deref()
+                        .map(|o| format!(" -> {o}"))
+                        .unwrap_or_default();
                     println!(
-                        "  DIFF {} ({}) RVA 0x{:08x} {} | disk=[{}] live=[{}]",
+                        "  [{}] {} ({}) RVA 0x{:08x} {}{} | disk=[{}] live=[{}]",
+                        d.classification,
                         d.module,
                         d.section,
                         d.rva,
                         d.export_hint.as_deref().unwrap_or(""),
+                        tgt,
                         d.disk_hex,
                         d.live_hex
                     );
@@ -324,6 +341,7 @@ fn cmd_dump(args: &[String]) {
                 pe_lens: rebuilt.pe_lens,
                 notes: rebuilt.notes,
                 trigger_reason: None,
+                trace_events: Vec::new(),
             };
             if as_json {
                 println!(
@@ -366,12 +384,14 @@ fn cmd_trace(args: &[String]) {
     let mut compact = false;
     let mut rebuild_iat = true;
     let mut timeout_ms = 8000u64;
+    let mut extra_args: Option<String> = None;
     let mut as_json = false;
     let mut out_path: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--args" => extra_args = Some(require_arg(args, &mut i, "--args").to_string()),
             "--mode" => {
                 let raw = require_arg(args, &mut i, "--mode");
                 mode = match raw {
@@ -411,6 +431,7 @@ fn cmd_trace(args: &[String]) {
         mode,
         rebuild_iat,
         timeout_ms,
+        args: extra_args,
         rebuild: RebuildOptions {
             compact,
             ..RebuildOptions::default()
@@ -440,6 +461,7 @@ fn cmd_trace(args: &[String]) {
                     pe_lens: res.rebuilt.pe_lens,
                     notes: res.rebuilt.notes,
                     trigger_reason: Some(res.trigger_reason),
+                    trace_events: res.trace_events,
                 };
                 println!(
                     "{}",
@@ -541,6 +563,7 @@ fn cmd_rebuild(args: &[String]) {
                     pe_lens: res.pe_lens,
                     notes: res.notes,
                     trigger_reason: None,
+                    trace_events: Vec::new(),
                 };
                 println!(
                     "{}",

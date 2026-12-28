@@ -84,12 +84,16 @@ pub fn diff_scan_reports(baseline: &ScanReport, current: &ScanReport) -> Snapsho
     let base_hooks: HashSet<(u64, String)> = baseline
         .hook_diffs
         .iter()
+        .filter(|h| h.classification != "RUNTIME_SELF_PATCH")
         .map(|h| (h.va, h.live_hex.clone()))
         .collect();
     let new_hooks: Vec<HookDiff> = current
         .hook_diffs
         .iter()
-        .filter(|h| !base_hooks.contains(&(h.va, h.live_hex.clone())))
+        .filter(|h| {
+            h.classification != "RUNTIME_SELF_PATCH"
+                && !base_hooks.contains(&(h.va, h.live_hex.clone()))
+        })
         .cloned()
         .collect();
 
