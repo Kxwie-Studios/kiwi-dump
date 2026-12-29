@@ -45,7 +45,11 @@ pub struct ExportIndex {
 
 fn dll_rank(name: &str) -> u8 {
     let lower = name.to_ascii_lowercase();
-    if lower == "kernel32.dll" || lower == "user32.dll" || lower == "advapi32.dll" || lower == "ws2_32.dll" {
+    if lower == "kernel32.dll"
+        || lower == "user32.dll"
+        || lower == "advapi32.dll"
+        || lower == "ws2_32.dll"
+    {
         3
     } else if is_api_set(&lower) {
         0
@@ -59,7 +63,9 @@ fn dll_rank(name: &str) -> u8 {
 fn api_set_hosts(target_key: &str) -> &'static [&'static str] {
     if target_key.starts_with("api-ms-win-crt-") {
         &["ucrtbase", "msvcrt"]
-    } else if target_key.starts_with("api-ms-win-security-") || target_key.starts_with("api-ms-win-service-") {
+    } else if target_key.starts_with("api-ms-win-security-")
+        || target_key.starts_with("api-ms-win-service-")
+    {
         &["advapi32", "sechost", "kernelbase", "ntdll"]
     } else if target_key.starts_with("api-ms-win-core-") || target_key.starts_with("ext-ms-win-") {
         &["kernelbase", "kernel32", "ntdll", "ucrtbase"]
@@ -94,7 +100,9 @@ impl ExportIndex {
         let dll = dll_name.into();
         let dll_key = normalize_dll_key(&dll);
         if let Some(ref sym) = name {
-            self.by_dll_name.entry((dll_key.clone(), sym.clone())).or_insert(va);
+            self.by_dll_name
+                .entry((dll_key.clone(), sym.clone()))
+                .or_insert(va);
         }
         self.by_dll_ord.entry((dll_key, ordinal)).or_insert(va);
         self.by_va.entry(va).or_insert(ResolvedExport {
@@ -120,17 +128,26 @@ impl ExportIndex {
         let mut added = 0usize;
         for exp in parsed {
             if let Some(fwd) = exp.forwarder {
-                self.pending_forwarders
-                    .push((exp.dll_name, exp.name, exp.aliases, exp.ordinal, fwd));
+                self.pending_forwarders.push((
+                    exp.dll_name,
+                    exp.name,
+                    exp.aliases,
+                    exp.ordinal,
+                    fwd,
+                ));
                 continue;
             }
             let va = base_va.saturating_add(u64::from(exp.rva));
             let dll_key = normalize_dll_key(&exp.dll_name);
             if let Some(ref sym) = exp.name {
-                self.by_dll_name.entry((dll_key.clone(), sym.clone())).or_insert(va);
+                self.by_dll_name
+                    .entry((dll_key.clone(), sym.clone()))
+                    .or_insert(va);
             }
             for alias in &exp.aliases {
-                self.by_dll_name.entry((dll_key.clone(), alias.clone())).or_insert(va);
+                self.by_dll_name
+                    .entry((dll_key.clone(), alias.clone()))
+                    .or_insert(va);
             }
             self.by_dll_ord.entry((dll_key, exp.ordinal)).or_insert(va);
 
@@ -172,10 +189,14 @@ impl ExportIndex {
                     progress = true;
                     let src_key = normalize_dll_key(&src_dll);
                     if let Some(ref sym) = src_name {
-                        self.by_dll_name.entry((src_key.clone(), sym.clone())).or_insert(va);
+                        self.by_dll_name
+                            .entry((src_key.clone(), sym.clone()))
+                            .or_insert(va);
                     }
                     for alias in &src_aliases {
-                        self.by_dll_name.entry((src_key.clone(), alias.clone())).or_insert(va);
+                        self.by_dll_name
+                            .entry((src_key.clone(), alias.clone()))
+                            .or_insert(va);
                     }
                     self.by_dll_ord.entry((src_key, src_ord)).or_insert(va);
 
@@ -447,9 +468,10 @@ pub fn scan_iat_thunks_with_oep(
 
     let mut clusters: Vec<Vec<(u32, ResolvedExport)>> = Vec::new();
     for (rva, exp) in resolved_slots {
-        let same_cluster = clusters.last().and_then(|c| c.last()).is_some_and(|(prev_rva, _)| {
-            rva.saturating_sub(*prev_rva) <= 0x400
-        });
+        let same_cluster = clusters
+            .last()
+            .and_then(|c| c.last())
+            .is_some_and(|(prev_rva, _)| rva.saturating_sub(*prev_rva) <= 0x400);
         if same_cluster {
             if let Some(c) = clusters.last_mut() {
                 c.push((rva, exp));
@@ -567,7 +589,10 @@ pub fn append_rebuilt_iat_section(
         .iter()
         .map(|s| {
             let span = s.virtual_size.max(s.raw_size).max(1);
-            align_up_u32(s.virtual_address.saturating_add(span), layout.section_alignment)
+            align_up_u32(
+                s.virtual_address.saturating_add(span),
+                layout.section_alignment,
+            )
         })
         .max()
         .unwrap_or(layout.section_alignment)
@@ -642,7 +667,8 @@ pub fn append_rebuilt_iat_section(
     );
 
     write_u16_le(pe_bytes, layout.coff_offset + 2, layout.num_sections + 1);
-    let required_hdr_end = align_up_usize(new_sec_header_off + 40, layout.file_alignment as usize) as u32;
+    let required_hdr_end =
+        align_up_usize(new_sec_header_off + 40, layout.file_alignment as usize) as u32;
     if required_hdr_end > layout.size_of_headers && (required_hdr_end as usize) <= first_raw_off {
         write_u32_le(pe_bytes, layout.optional_offset + 60, required_hdr_end);
     }

@@ -109,15 +109,22 @@ pub fn rebuild_pe_from_memory(
     let reloc_zeroed = if reloc_dir.rva == 0 || reloc_dir.size < 8 {
         true
     } else if let Some(off) = rebuilt_layout.rva_to_offset(reloc_dir.rva, false, out.len()) {
-        let check_end = off.saturating_add(reloc_dir.size.min(64) as usize).min(out.len());
+        let check_end = off
+            .saturating_add(reloc_dir.size.min(64) as usize)
+            .min(out.len());
         out[off..check_end].iter().all(|&b| b == 0)
     } else {
         true
     };
-    if reloc_zeroed && (rebuilt_layout.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0 {
+    if reloc_zeroed
+        && (rebuilt_layout.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0
+    {
         let updated = rebuilt_layout.dll_characteristics & !IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
         write_u16_le(&mut out, rebuilt_layout.optional_offset + 70, updated);
-        notes.push("Cleared DYNAMIC_BASE because .reloc table was discarded or empty in memory".to_string());
+        notes.push(
+            "Cleared DYNAMIC_BASE because .reloc table was discarded or empty in memory"
+                .to_string(),
+        );
     }
 
     if rebuilt_layout.data_dirs[DIR_TLS].rva != 0 {
@@ -132,7 +139,10 @@ pub fn rebuild_pe_from_memory(
         .iter()
         .map(|s| {
             let span = s.virtual_size.max(s.raw_size).max(1);
-            align_up_u32(s.virtual_address.saturating_add(span), rebuilt_layout.section_alignment)
+            align_up_u32(
+                s.virtual_address.saturating_add(span),
+                rebuilt_layout.section_alignment,
+            )
         })
         .max()
         .unwrap_or(rebuilt_layout.size_of_image);
@@ -225,7 +235,8 @@ fn sorted_section_spans(layout: &PeLayout, total_len: usize) -> Vec<(usize, u32)
         .iter()
         .map(|s| {
             let va = s.virtual_address as usize;
-            let vs = align_up_u32(s.virtual_size.max(s.raw_size), layout.section_alignment) as usize;
+            let vs =
+                align_up_u32(s.virtual_size.max(s.raw_size), layout.section_alignment) as usize;
             va.saturating_add(vs)
         })
         .max()
@@ -263,14 +274,18 @@ fn unmap_raw_align(mapped: &[u8], layout: &PeLayout, notes: &mut Vec<String>) ->
         write_u32_le(&mut out, sec.header_offset + 20, sec.virtual_address);
     }
 
-    notes.push("Unmapped memory image with raw-align layout (PointerToRawData = VirtualAddress)".to_string());
+    notes.push(
+        "Unmapped memory image with raw-align layout (PointerToRawData = VirtualAddress)"
+            .to_string(),
+    );
     out
 }
 
 fn unmap_compact(mapped: &[u8], layout: &PeLayout, notes: &mut Vec<String>) -> Vec<u8> {
     let file_align = (layout.file_alignment as usize).max(0x200);
     let hdr_size = align_up_usize(
-        (layout.size_of_headers as usize).max(layout.section_table_offset + layout.sections.len() * 40),
+        (layout.size_of_headers as usize)
+            .max(layout.section_table_offset + layout.sections.len() * 40),
         file_align,
     );
     let mut out = vec![0u8; hdr_size];

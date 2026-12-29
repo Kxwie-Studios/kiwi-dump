@@ -62,7 +62,12 @@ fn build_synthetic_mapped_pe64() -> (Vec<u8>, ExportIndex) {
     let va_load_lib = 0x0000_7FFB_1000_2100u64;
     let va_msg_box = 0x0000_7FFB_2000_4400u64;
     exports.add_synthetic_export(va_exit, "KERNEL32.dll", Some("ExitProcess".into()), 10);
-    exports.add_synthetic_export(va_get_proc, "KERNEL32.dll", Some("GetProcAddress".into()), 11);
+    exports.add_synthetic_export(
+        va_get_proc,
+        "KERNEL32.dll",
+        Some("GetProcAddress".into()),
+        11,
+    );
     exports.add_synthetic_export(va_load_lib, "KERNEL32.dll", Some("LoadLibraryA".into()), 12);
     exports.add_synthetic_export(va_msg_box, "USER32.dll", Some("MessageBoxA".into()), 50);
 
@@ -127,7 +132,10 @@ fn synthetic_pe_iat_scan_rebuild_and_pe_lens_verification() {
     let compact = rebuild_pe_from_memory(&mapped, Some(&discovered), &compact_opts)
         .expect("compact rebuild should succeed");
     assert!(compact.pe_lens.as_ref().is_some_and(|p| p.checksum_valid));
-    assert_eq!(compact.pe_lens.as_ref().map(|p| p.import_functions), Some(4));
+    assert_eq!(
+        compact.pe_lens.as_ref().map(|p| p.import_functions),
+        Some(4)
+    );
 }
 
 #[test]
@@ -147,10 +155,8 @@ fn protected_os_processes_and_unc_paths_are_blocked() {
 #[test]
 fn yara_rule_generator_wildcards_rip_relative_x64_and_emits_iocs() {
     let raw = [
-        0xE8, 0x12, 0x34, 0x56, 0x78,
-        0xFF, 0x15, 0xAA, 0xBB, 0xCC, 0xDD,
-        0x48, 0x8B, 0x05, 0x11, 0x22, 0x33, 0x44,
-        0xC3,
+        0xE8, 0x12, 0x34, 0x56, 0x78, 0xFF, 0x15, 0xAA, 0xBB, 0xCC, 0xDD, 0x48, 0x8B, 0x05, 0x11,
+        0x22, 0x33, 0x44, 0xC3,
     ];
     let pat = wildcard_relocatable_x64(&raw);
     assert_eq!(
@@ -315,8 +321,11 @@ fn local_server_enforces_loopback_host_csp_and_csrf() {
     {
         let mut s = TcpStream::connect(addr).unwrap();
         s.write_all(
-            format!("POST /api/scan?pid=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port())
-                .as_bytes(),
+            format!(
+                "POST /api/scan?pid=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                addr.port()
+            )
+            .as_bytes(),
         )
         .unwrap();
         let mut resp = String::new();
@@ -355,8 +364,11 @@ fn local_server_enforces_loopback_host_csp_and_csrf() {
     {
         let mut s = TcpStream::connect(addr).unwrap();
         s.write_all(
-            format!("GET /api/processes HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port())
-                .as_bytes(),
+            format!(
+                "GET /api/processes HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                addr.port()
+            )
+            .as_bytes(),
         )
         .unwrap();
         let mut resp = String::new();
@@ -441,7 +453,10 @@ fn live_windows_trace_ep_dumps_and_rebuilds_real_pe_with_pe_lens() {
     assert_ne!(outcome.captured_oep_rva, 0);
     assert!(outcome.rebuilt.iat_rebuilt && outcome.rebuilt.iat_thunks >= 5);
 
-    let pl = outcome.rebuilt.pe_lens.expect("pe-lens should validate dumped where.exe");
+    let pl = outcome
+        .rebuilt
+        .pe_lens
+        .expect("pe-lens should validate dumped where.exe");
     assert!(pl.checksum_valid);
     assert_eq!(pl.entry_point_rva, outcome.captured_oep_rva);
     assert!(pl.import_dlls >= 1 && pl.import_functions >= 5);
@@ -478,7 +493,8 @@ fn live_windows_self_scan_detects_inline_code_hook_diff() {
         fn drop(&mut self) {
             unsafe {
                 std::ptr::copy_nonoverlapping(self.orig.as_ptr(), self.addr as *mut u8, 5);
-                let _ = FlushInstructionCache(GetCurrentProcess(), Some(self.addr as *const c_void), 5);
+                let _ =
+                    FlushInstructionCache(GetCurrentProcess(), Some(self.addr as *const c_void), 5);
                 let mut dummy = PAGE_PROTECTION_FLAGS(0);
                 let _ = VirtualProtect(self.addr as *const c_void, 5, self.old_prot, &mut dummy);
             }
@@ -522,12 +538,19 @@ fn live_windows_self_scan_detects_inline_code_hook_diff() {
     assert_eq!(matched.unwrap().classification, "DETOUR");
     assert!(matched.unwrap().detour_target.is_some());
     assert!(
-        matched.unwrap().live_disasm.iter().any(|l| l.starts_with("jmp ")),
+        matched
+            .unwrap()
+            .live_disasm
+            .iter()
+            .any(|l| l.starts_with("jmp ")),
         "hook diff should include live x86_64 disassembly of the E9 jmp"
     );
     assert!(report
         .anomalies
         .iter()
         .any(|a| a.kind == "INLINE_CODE_HOOK" || a.kind == "PROCESS_HOLLOWING_OR_MASS_PATCH"));
-    assert_eq!(inline_hook_canary(1), 0x045D_9F3B_u32.wrapping_add(0x1337_C0DE));
+    assert_eq!(
+        inline_hook_canary(1),
+        0x045D_9F3B_u32.wrapping_add(0x1337_C0DE)
+    );
 }

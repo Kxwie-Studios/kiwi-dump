@@ -132,16 +132,18 @@ impl PeLayout {
 
         let raw_sec_align = read_u32_le(data, optional_offset + 32)?;
         let raw_file_align = read_u32_le(data, optional_offset + 36)?;
-        let file_alignment = if raw_file_align.is_power_of_two() && (0x200..=0x10000).contains(&raw_file_align) {
-            raw_file_align
-        } else {
-            0x200
-        };
-        let section_alignment = if raw_sec_align.is_power_of_two() && (0x200..=0x10_0000).contains(&raw_sec_align) {
-            raw_sec_align.max(file_alignment)
-        } else {
-            0x1000
-        };
+        let file_alignment =
+            if raw_file_align.is_power_of_two() && (0x200..=0x10000).contains(&raw_file_align) {
+                raw_file_align
+            } else {
+                0x200
+            };
+        let section_alignment =
+            if raw_sec_align.is_power_of_two() && (0x200..=0x10_0000).contains(&raw_sec_align) {
+                raw_sec_align.max(file_alignment)
+            } else {
+                0x1000
+            };
         let size_of_image = read_u32_le(data, optional_offset + 56)?;
         let size_of_headers = read_u32_le(data, optional_offset + 60)?;
         let checksum_offset = optional_offset + 64;
@@ -149,18 +151,24 @@ impl PeLayout {
         let subsystem = read_u16_le(data, optional_offset + 68)?;
         let dll_characteristics = read_u16_le(data, optional_offset + 70)?;
         let declared_dirs = read_u32_le(data, num_rva_off)?.min(16);
-        let max_fit_dirs = (size_of_optional_header.saturating_sub(data_dirs_offset - optional_offset) / 8) as u32;
+        let max_fit_dirs =
+            (size_of_optional_header.saturating_sub(data_dirs_offset - optional_offset) / 8) as u32;
         let num_data_dirs = declared_dirs.min(max_fit_dirs).min(16);
 
         let mut data_dirs = [DataDir::default(); 16];
-        for (i, dir) in data_dirs.iter_mut().enumerate().take(num_data_dirs as usize) {
+        for (i, dir) in data_dirs
+            .iter_mut()
+            .enumerate()
+            .take(num_data_dirs as usize)
+        {
             let off = data_dirs_offset + i * 8;
             if off + 8 <= data.len() {
                 dir.rva = read_u32_le(data, off)?;
                 dir.size = read_u32_le(data, off + 4)?;
             }
         }
-        let has_security_dir = data_dirs[DIR_SECURITY].rva != 0 && data_dirs[DIR_SECURITY].size >= 8;
+        let has_security_dir =
+            data_dirs[DIR_SECURITY].rva != 0 && data_dirs[DIR_SECURITY].size >= 8;
 
         let section_table_offset = optional_offset + size_of_optional_header;
         let sections_end = section_table_offset.saturating_add(usize::from(num_sections) * 40);
@@ -384,7 +392,9 @@ pub fn map_disk_image_and_relocate(
         let reloc_dir = layout.data_dirs[DIR_BASERELOC];
         if reloc_dir.rva != 0 && reloc_dir.size >= 8 {
             let start = reloc_dir.rva as usize;
-            let end = start.saturating_add(reloc_dir.size as usize).min(mapped.len());
+            let end = start
+                .saturating_add(reloc_dir.size as usize)
+                .min(mapped.len());
             let mut cursor = start;
             while cursor + 8 <= end {
                 let page_rva = read_u32_le(&mapped, cursor).unwrap_or(0);
@@ -472,7 +482,9 @@ pub fn collect_iat_byte_mask(mapped: &[u8], layout: &PeLayout) -> HashSet<u32> {
     let delay_dir = layout.data_dirs[DIR_DELAY_IMPORT];
     if delay_dir.rva != 0 && delay_dir.size >= 32 {
         let mut off = delay_dir.rva as usize;
-        let end = off.saturating_add(delay_dir.size as usize).min(mapped.len());
+        let end = off
+            .saturating_add(delay_dir.size as usize)
+            .min(mapped.len());
         while off + 32 <= end {
             let dll_name = read_u32_le(mapped, off + 4).unwrap_or(0);
             let iat_rva = read_u32_le(mapped, off + 12).unwrap_or(0);
@@ -643,13 +655,12 @@ pub fn compute_pe_checksum(data: &[u8], checksum_field_offset: usize) -> u32 {
         } else {
             u64::from(data[idx])
         };
-        let hi = if idx + 1 >= data.len()
-            || (idx + 1 >= checksum_field_offset && idx + 1 < skip_end)
-        {
-            0
-        } else {
-            u64::from(data[idx + 1])
-        };
+        let hi =
+            if idx + 1 >= data.len() || (idx + 1 >= checksum_field_offset && idx + 1 < skip_end) {
+                0
+            } else {
+                u64::from(data[idx + 1])
+            };
         let word = lo | (hi << 8);
         sum += word;
         sum = (sum & 0xFFFF) + (sum >> 16);

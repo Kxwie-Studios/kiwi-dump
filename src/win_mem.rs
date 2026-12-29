@@ -20,7 +20,9 @@ mod imp {
     use std::mem::size_of;
 
     use windows::core::{s, w, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, BOOL, DUPLICATE_SAME_ACCESS, HANDLE, HMODULE};
+    use windows::Win32::Foundation::{
+        CloseHandle, DuplicateHandle, BOOL, DUPLICATE_SAME_ACCESS, HANDLE, HMODULE,
+    };
     use windows::Win32::System::Diagnostics::Debug::{
         GetThreadContext, ReadProcessMemory, CONTEXT, CONTEXT_FLAGS,
     };
@@ -120,7 +122,16 @@ mod imp {
             let mut dup = HANDLE::default();
             let dup_ok = unsafe {
                 let cur = GetCurrentProcess();
-                DuplicateHandle(cur, raw_handle, cur, &mut dup, 0, false, DUPLICATE_SAME_ACCESS).is_ok()
+                DuplicateHandle(
+                    cur,
+                    raw_handle,
+                    cur,
+                    &mut dup,
+                    0,
+                    false,
+                    DUPLICATE_SAME_ACCESS,
+                )
+                .is_ok()
             };
             let handle = if dup_ok && !dup.is_invalid() {
                 dup
@@ -208,9 +219,14 @@ mod imp {
         let mut buf = vec![0u16; 1024];
         let mut len = buf.len() as u32;
         unsafe {
-            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
-                .ok()
-                .map(|_| String::from_utf16_lossy(&buf[..len as usize]))
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .ok()
+            .map(|_| String::from_utf16_lossy(&buf[..len as usize]))
         }
     }
 
@@ -825,6 +841,6 @@ mod imp {
     }
 }
 
-pub use imp::{list_processes, LiveProcess};
 #[cfg(windows)]
 pub use imp::{detect_arch, enumerate_modules, read_memory_resilient};
+pub use imp::{list_processes, LiveProcess};

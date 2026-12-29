@@ -196,7 +196,12 @@ pub struct DisasmLine {
     pub note: Option<String>,
 }
 
-pub fn disassemble_slice(bytes: &[u8], base_va: u64, is_64: bool, max_insns: usize) -> Vec<DisasmLine> {
+pub fn disassemble_slice(
+    bytes: &[u8],
+    base_va: u64,
+    is_64: bool,
+    max_insns: usize,
+) -> Vec<DisasmLine> {
     disassemble_slice_with_symbols(bytes, base_va, is_64, max_insns, None)
 }
 
@@ -260,7 +265,12 @@ fn extract_target_va(mnemonic: &str, operands: &str) -> Option<u64> {
     u64::from_str_radix(&hex_part, 16).ok()
 }
 
-pub fn disassemble_compact(bytes: &[u8], base_va: u64, is_64: bool, max_insns: usize) -> Vec<String> {
+pub fn disassemble_compact(
+    bytes: &[u8],
+    base_va: u64,
+    is_64: bool,
+    max_insns: usize,
+) -> Vec<String> {
     disassemble_slice(bytes, base_va, is_64, max_insns)
         .into_iter()
         .map(|l| match l.note {

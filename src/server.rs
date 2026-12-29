@@ -287,7 +287,13 @@ fn handle_connection(
     }
 
     let Some(host) = headers.get("host") else {
-        write_response(&mut stream, 400, "Bad Request", "text/plain", b"Missing Host");
+        write_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "text/plain",
+            b"Missing Host",
+        );
         return;
     };
     if !is_loopback_host(host) {
@@ -384,8 +390,9 @@ fn handle_connection(
                 None
             };
             if let Some((pid, name, ts)) = pinned {
-                let body = serde_json::json!({ "pid": pid, "process_name": name, "scanned_at_unix": ts })
-                    .to_string();
+                let body =
+                    serde_json::json!({ "pid": pid, "process_name": name, "scanned_at_unix": ts })
+                        .to_string();
                 write_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
             } else {
                 write_json_error(&mut stream, 400, "No scanned process to pin as baseline");
@@ -394,7 +401,11 @@ fn handle_connection(
         ("POST", "/api/diff") => {
             let baseline = cache.lock().ok().and_then(|c| c.baseline_scan.clone());
             let Some(base_rep) = baseline else {
-                write_json_error(&mut stream, 400, "No pinned baseline; click Pin Baseline first");
+                write_json_error(
+                    &mut stream,
+                    400,
+                    "No pinned baseline; click Pin Baseline first",
+                );
                 return;
             };
             let pid = params
@@ -440,9 +451,8 @@ fn handle_connection(
 
             match dump_process_image(pid, base, rebuild_iat, &opts) {
                 Ok((rebuilt, iat, used_base)) => {
-                    let filename = sanitize_download_name(&format!(
-                        "pid_{pid}_0x{used_base:x}_rebuilt.exe"
-                    ));
+                    let filename =
+                        sanitize_download_name(&format!("pid_{pid}_0x{used_base:x}_rebuilt.exe"));
                     let art_id = format!("art_{}", next_artifact_id.fetch_add(1, Ordering::SeqCst));
                     let raw_size = rebuilt.raw_input_size;
                     let rebuilt_size = rebuilt.pe_bytes.len();
@@ -577,7 +587,11 @@ fn handle_connection(
                 let _ = stream.write_all(&bytes);
                 let _ = stream.flush();
             } else {
-                write_json_error(&mut stream, 404, "No dumped image available for that artifact id");
+                write_json_error(
+                    &mut stream,
+                    404,
+                    "No dumped image available for that artifact id",
+                );
             }
         }
         ("GET", "/api/report/yara") => {
@@ -588,7 +602,13 @@ fn handle_connection(
             let scan = cache.lock().ok().and_then(|c| c.last_scan.clone());
             if let Some(rep) = scan {
                 let rule = generate_yara_rule(&rep);
-                write_response(&mut stream, 200, "OK", "text/plain; charset=utf-8", rule.as_bytes());
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "text/plain; charset=utf-8",
+                    rule.as_bytes(),
+                );
             } else {
                 write_json_error(&mut stream, 404, "No scan report available yet");
             }
@@ -601,7 +621,13 @@ fn handle_connection(
             let scan = cache.lock().ok().and_then(|c| c.last_scan.clone());
             if let Some(rep) = scan {
                 let html = render_offline_html(&rep);
-                write_response(&mut stream, 200, "OK", "text/html; charset=utf-8", html.as_bytes());
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "text/html; charset=utf-8",
+                    html.as_bytes(),
+                );
             } else {
                 write_json_error(&mut stream, 404, "No scan report available yet");
             }
@@ -714,7 +740,13 @@ fn handle_connection(
         }
         ("POST", "/api/shutdown") => {
             shutdown.store(true, Ordering::SeqCst);
-            write_response(&mut stream, 200, "OK", "application/json", br#"{"ok":true}"#);
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                br#"{"ok":true}"#,
+            );
         }
         _ => write_response(&mut stream, 404, "Not Found", "text/plain", b"Not found"),
     }

@@ -82,7 +82,12 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
 
     let mut app_name: Vec<u16> = sample_path.to_string_lossy().encode_utf16().collect();
     app_name.push(0);
-    let cmd_str = match opts.args.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let cmd_str = match opts
+        .args
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(extra) => format!("\"{}\" {extra}", sample_path.display()),
         None => format!("\"{}\"", sample_path.display()),
     };
@@ -141,7 +146,9 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
     };
     let child_pid = pi.dwProcessId;
     if detect_arch(child.process) == "x86 (WOW64)" {
-        return Err("32-bit WOW64 tracing is not supported; supply a 64-bit PE32+ executable".to_string());
+        return Err(
+            "32-bit WOW64 tracing is not supported; supply a 64-bit PE32+ executable".to_string(),
+        );
     }
 
     let started = Instant::now();
@@ -448,7 +455,8 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                                         arm_guard_range(child.process, gva, gsz, &mut saved_prot)
                                     {
                                         let label = if ava >= image_base
-                                            && ava < image_base.saturating_add(u64::from(image_size))
+                                            && ava
+                                                < image_base.saturating_add(u64::from(image_size))
                                         {
                                             "unpacked"
                                         } else {
@@ -511,7 +519,8 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                             }
                         }
                     }
-                    if let Some((gva, gsz, orig_prot)) = rearm_guard_on_step.remove(&ev.dwThreadId) {
+                    if let Some((gva, gsz, orig_prot)) = rearm_guard_on_step.remove(&ev.dwThreadId)
+                    {
                         let mut dummy = PAGE_PROTECTION_FLAGS(0);
                         let _ = unsafe {
                             VirtualProtectEx(
@@ -682,15 +691,9 @@ fn find_kernelbase_export(
 
     let modules = enumerate_modules(proc_handle);
     for target in ["kernelbase.dll", "kernel32.dll"] {
-        if let Some(m) = modules
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(target))
-        {
-            let img = read_memory_resilient(
-                proc_handle,
-                m.base,
-                (m.size as usize).min(16 * 1024 * 1024),
-            );
+        if let Some(m) = modules.iter().find(|m| m.name.eq_ignore_ascii_case(target)) {
+            let img =
+                read_memory_resilient(proc_handle, m.base, (m.size as usize).min(16 * 1024 * 1024));
             if let Ok(layout) = PeLayout::parse(&img) {
                 for exp in parse_exports(&img, &layout, true, &m.name) {
                     if exp.forwarder.is_none()

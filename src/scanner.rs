@@ -85,14 +85,18 @@ fn check_disk_security_dir(path: &str) -> bool {
         return false;
     };
     hdr.truncate(n);
-    PeLayout::parse(&hdr).map(|l| l.has_security_dir).unwrap_or(false)
+    PeLayout::parse(&hdr)
+        .map(|l| l.has_security_dir)
+        .unwrap_or(false)
 }
 
 fn detect_shellcode_indicators(sample: &[u8], ioc_strings: &[String]) -> Option<&'static str> {
     if sample
         .windows(9)
         .any(|w| w == [0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00])
-        || sample.windows(4).any(|w| w == [0x65, 0x48, 0x8B, 0x40] || w == [0x65, 0x48, 0x8B, 0x52])
+        || sample
+            .windows(4)
+            .any(|w| w == [0x65, 0x48, 0x8B, 0x40] || w == [0x65, 0x48, 0x8B, 0x52])
     {
         return Some("Direct PEB walk via gs:[0x60]");
     }
@@ -174,7 +178,10 @@ fn decode_detour_target(
         return (Some(u64::from(imm)), false);
     }
     let is_ret_patch = b0 == 0xC3
-        || (slice.len() >= 3 && (slice[0] == 0x31 || slice[0] == 0x33) && slice[1] == 0xC0 && slice[2] == 0xC3)
+        || (slice.len() >= 3
+            && (slice[0] == 0x31 || slice[0] == 0x33)
+            && slice[1] == 0xC0
+            && slice[2] == 0xC3)
         || (slice.len() >= 6 && slice[0] == 0xB8 && slice[5] == 0xC3);
     (None, is_ret_patch)
 }
@@ -209,11 +216,17 @@ fn is_benign_clr_self_patch(
     if len <= 2 {
         return true;
     }
-    if live_slice.len() >= 9 && live_slice[0] == 0x65 && live_slice[1] == 0x48 && live_slice[2] == 0x8B {
+    if live_slice.len() >= 9
+        && live_slice[0] == 0x65
+        && live_slice[1] == 0x48
+        && live_slice[2] == 0x8B
+    {
         return true;
     }
     if live_slice.windows(2).any(|w| w == [0x48, 0xB8])
-        && !live_slice.windows(2).any(|w| w == [0xFF, 0xE0] || w == [0xFF, 0xD0])
+        && !live_slice
+            .windows(2)
+            .any(|w| w == [0xFF, 0xE0] || w == [0xFF, 0xD0])
     {
         return true;
     }
@@ -276,12 +289,11 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
         }
         export_index.add_module_exports(&m.name, m.base, &live_img, true);
         if let Ok(layout) = PeLayout::parse(&live_img) {
-            let mut pairs: Vec<(u32, String)> =
-                parse_exports(&live_img, &layout, true, &m.name)
-                    .into_iter()
-                    .filter(|e| e.forwarder.is_none())
-                    .map(|e| (e.rva, e.name.unwrap_or_else(|| format!("#{}", e.ordinal))))
-                    .collect();
+            let mut pairs: Vec<(u32, String)> = parse_exports(&live_img, &layout, true, &m.name)
+                .into_iter()
+                .filter(|e| e.forwarder.is_none())
+                .map(|e| (e.rva, e.name.unwrap_or_else(|| format!("#{}", e.ordinal))))
+                .collect();
             pairs.sort_by_key(|(rva, _)| *rva);
             module_export_rvas.insert(m.name.to_ascii_lowercase(), pairs);
         }
@@ -417,7 +429,12 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                     size: reg.size,
                     module: None,
                     entropy: Some(ent),
-                    summary: format!("{sc_reason} in unbacked {} {} ({} KB)", reg.mem_type, reg.protect, (reg.size / 1024).max(1)),
+                    summary: format!(
+                        "{sc_reason} in unbacked {} {} ({} KB)",
+                        reg.mem_type,
+                        reg.protect,
+                        (reg.size / 1024).max(1)
+                    ),
                     details: format!("Base 0x{:016x}, entropy {:.3}", reg.base, ent),
                     disasm_preview,
                     ioc_strings,
@@ -433,7 +450,10 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                     module: Some("atlthunk.dll".to_string()),
                     entropy: Some(ent),
                     summary: format!("ATL WndProc thunk page (4 KB, entropy {:.2})", ent),
-                    details: format!("Base 0x{:016x}, expected in processes loading atlthunk.dll", reg.base),
+                    details: format!(
+                        "Base 0x{:016x}, expected in processes loading atlthunk.dll",
+                        reg.base
+                    ),
                     disasm_preview,
                     ioc_strings: Vec::new(),
                     sample_hex: None,
@@ -455,7 +475,10 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                         (reg.size / 1024).max(1),
                         ent
                     ),
-                    details: format!("Base 0x{:016x}, classified as runtime JIT allocation", reg.base),
+                    details: format!(
+                        "Base 0x{:016x}, classified as runtime JIT allocation",
+                        reg.base
+                    ),
                     disasm_preview,
                     ioc_strings: Vec::new(),
                     sample_hex: None,
@@ -550,7 +573,10 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
                         reg.protect,
                         (reg.size / 1024).max(1)
                     ),
-                    details: format!("Base 0x{:016x}, expected CLR write-barrier hotpatch page", reg.base),
+                    details: format!(
+                        "Base 0x{:016x}, expected CLR write-barrier hotpatch page",
+                        reg.base
+                    ),
                     disasm_preview: Vec::new(),
                     ioc_strings: Vec::new(),
                     sample_hex: None,
@@ -766,7 +792,9 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
             let lower = sym.to_ascii_lowercase();
             if lower.contains("loadlibrary") || lower.contains("ldrloaddll") {
                 suspicious = true;
-                reason = Some(format!("Thread spawned directly on DLL loader stub ({sym})"));
+                reason = Some(format!(
+                    "Thread spawned directly on DLL loader stub ({sym})"
+                ));
             }
         }
 
@@ -1027,7 +1055,10 @@ fn diff_executable_sections(
         if !sec.is_executable() {
             continue;
         }
-        if matches!(sec.name.as_str(), "fothk" | ".retplne" | ".impcall" | ".fothk") {
+        if matches!(
+            sec.name.as_str(),
+            "fothk" | ".retplne" | ".impcall" | ".fothk"
+        ) {
             continue;
         }
         let start = sec.virtual_address as usize;
@@ -1222,13 +1253,19 @@ fn check_live_iat_integrity(
                     actual_va: live_va,
                     actual_owner: "UNBACKED_MEMORY".to_string(),
                 });
-            } else if let Some(expected_va) = exports.lookup_expected(&expected_dll, &expected_api) {
+            } else if let Some(expected_va) = exports.lookup_expected(&expected_dll, &expected_api)
+            {
                 if expected_va != live_va {
                     let owner_name = actual_owner.unwrap_or_else(|| "unknown".to_string());
                     let lower_owner = owner_name.to_ascii_lowercase();
                     let benign_forward = matches!(
                         lower_owner.as_str(),
-                        "ntdll.dll" | "kernelbase.dll" | "kernel32.dll" | "ucrtbase.dll" | "sechost.dll" | "combase.dll"
+                        "ntdll.dll"
+                            | "kernelbase.dll"
+                            | "kernel32.dll"
+                            | "ucrtbase.dll"
+                            | "sechost.dll"
+                            | "combase.dll"
                     );
                     if !benign_forward {
                         findings.push(IatHookFinding {

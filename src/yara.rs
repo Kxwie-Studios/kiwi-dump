@@ -36,10 +36,7 @@ pub fn wildcard_relocatable_x64(bytes: &[u8]) -> String {
             i += 5;
             continue;
         }
-        if b0 == 0xFF
-            && i + 6 <= bytes.len()
-            && (bytes[i + 1] == 0x15 || bytes[i + 1] == 0x25)
-        {
+        if b0 == 0xFF && i + 6 <= bytes.len() && (bytes[i + 1] == 0x15 || bytes[i + 1] == 0x25) {
             tokens.push(format!("{b0:02X}"));
             tokens.push(format!("{:02X}", bytes[i + 1]));
             tokens.extend(["??", "??", "??", "??"].into_iter().map(String::from));
@@ -83,7 +80,10 @@ pub fn generate_yara_rule(report: &ScanReport) -> String {
         "        verdict = \"{} ({}/100)\"\n",
         report.summary.verdict, report.summary.risk_score
     ));
-    out.push_str(&format!("        scanned_at_unix = {}\n", report.scanned_at_unix));
+    out.push_str(&format!(
+        "        scanned_at_unix = {}\n",
+        report.scanned_at_unix
+    ));
     out.push_str("    strings:\n");
 
     let mut hex_vars = Vec::new();
@@ -146,7 +146,9 @@ pub fn generate_yara_rule(report: &ScanReport) -> String {
     } else {
         out.push_str("    condition:\n");
         match (hex_vars.is_empty(), str_vars.is_empty()) {
-            (false, false) => out.push_str("        any of ($hook_*, $code_*) or any of ($ioc_*)\n"),
+            (false, false) => {
+                out.push_str("        any of ($hook_*, $code_*) or any of ($ioc_*)\n")
+            }
             (false, true) => out.push_str("        any of ($hook_*, $code_*)\n"),
             (true, false) => out.push_str("        any of ($ioc_*)\n"),
             (true, true) => out.push_str("        false\n"),
