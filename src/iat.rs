@@ -7,6 +7,7 @@ use crate::pe_format::{
     write_u16_le, write_u32_le, PeLayout, DIR_BOUND_IMPORT, DIR_IAT, DIR_IMPORT,
     IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
 };
+use crate::win_mem::ProcessMemoryReader;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedExport {
@@ -312,6 +313,8 @@ pub struct DiscoveredIat {
     pub iat_start_rva: u32,
     pub iat_size: u32,
     pub code_xrefs_found: usize,
+    #[serde(default)]
+    pub trampoline_hops_resolved: usize,
 }
 
 pub fn scan_iat_thunks(
@@ -319,7 +322,7 @@ pub fn scan_iat_thunks(
     layout: &PeLayout,
     exports: &ExportIndex,
 ) -> DiscoveredIat {
-    scan_iat_thunks_with_oep(mapped_image, layout, exports, None)
+    scan_iat_thunks_with_reader(mapped_image, layout, exports, None, layout.image_base, None)
 }
 
 pub fn scan_iat_thunks_with_oep(
@@ -328,9 +331,31 @@ pub fn scan_iat_thunks_with_oep(
     exports: &ExportIndex,
     oep_rva: Option<u32>,
 ) -> DiscoveredIat {
-    if !layout.is_pe64 || exports.is_empty() {
+    scan_iat_thunks_with_reader(
+        mapped_image,
+        layout,
+        exports,
+        oep_rva,
+        layout.image_base,
+        None,
+    )
+}
+
+pub fn scan_iat_thunks_with_reader(
+    mapped_image: &[u8],
+    layout: &PeLayout,
+    exports: &ExportIndex,
+    oep_rva: Option<u32>,
+    image_base: u64,
+    reader: Option<&dyn ProcessMemoryReader>,
+) -> DiscoveredIat {
+    if exports.is_empty() {
         return DiscoveredIat::default();
     }
+
+    let is_64 = layout.is_pe64;
+    let ptr_size: u32 = if is_64 { 8 } else { 4 };
+    let ptr_usize = ptr_size as usize;
 
     let mut seed_slots: Vec<u32> = Vec::new();
     let mut code_xrefs_found = 0usize;
@@ -368,16 +393,27 @@ pub fn scan_iat_thunks_with_oep(
             let b1 = mapped_image[i + 1];
 
             if b0 == 0xFF && (b1 == 0x15 || b1 == 0x25) {
-                let disp = read_u32_le(mapped_image, i + 2).unwrap_or(0) as i32;
-                let next_rip = (i + 6) as i64;
-                let target = next_rip.wrapping_add(i64::from(disp));
-                if let Some(slot_rva) = check_thunk_slot(mapped_image, target, exports) {
+                let target = if is_64 {
+                    let disp = read_u32_le(mapped_image, i + 2).unwrap_or(0) as i32;
+                    ((i + 6) as i64).wrapping_add(i64::from(disp))
+                } else {
+                    let abs_va = u64::from(read_u32_le(mapped_image, i + 2).unwrap_or(0));
+                    if abs_va >= image_base {
+                        (abs_va - image_base) as i64
+                    } else {
+                        -1
+                    }
+                };
+                if let Some(slot_rva) =
+                    check_thunk_slot(mapped_image, target, is_64, image_base, exports, reader)
+                {
                     seed_slots.push(slot_rva);
                     code_xrefs_found += 1;
                 }
             }
 
-            if i + 7 <= end
+            if is_64
+                && i + 7 <= end
                 && (b0 == 0x48 || b0 == 0x4C)
                 && b1 == 0x8B
                 && (mapped_image[i + 2] & 0xC7) == 0x05
@@ -385,7 +421,9 @@ pub fn scan_iat_thunks_with_oep(
                 let disp = read_u32_le(mapped_image, i + 3).unwrap_or(0) as i32;
                 let next_rip = (i + 7) as i64;
                 let target = next_rip.wrapping_add(i64::from(disp));
-                if let Some(slot_rva) = check_thunk_slot(mapped_image, target, exports) {
+                if let Some(slot_rva) =
+                    check_thunk_slot(mapped_image, target, is_64, image_base, exports, reader)
+                {
                     seed_slots.push(slot_rva);
                     code_xrefs_found += 1;
                 }
@@ -396,26 +434,39 @@ pub fn scan_iat_thunks_with_oep(
     }
 
     let existing_iat = layout.data_dirs[DIR_IAT];
-    if existing_iat.rva != 0 && existing_iat.size >= 8 {
+    if existing_iat.rva != 0 && existing_iat.size >= ptr_size {
         let mut cursor = existing_iat.rva;
         let limit = existing_iat
             .rva
             .saturating_add(existing_iat.size.min(512 * 1024));
-        while cursor.saturating_add(8) <= limit && (cursor as usize) + 8 <= mapped_image.len() {
-            if check_thunk_slot(mapped_image, i64::from(cursor), exports).is_some() {
+        while cursor.saturating_add(ptr_size) <= limit
+            && (cursor as usize) + ptr_usize <= mapped_image.len()
+        {
+            if check_thunk_slot(
+                mapped_image,
+                i64::from(cursor),
+                is_64,
+                image_base,
+                exports,
+                reader,
+            )
+            .is_some()
+            {
                 seed_slots.push(cursor);
             }
-            cursor = cursor.saturating_add(8);
+            cursor = cursor.saturating_add(ptr_size);
         }
     }
 
     if seed_slots.is_empty() {
         let mut rva = 0x1000usize;
-        while rva + 8 <= mapped_image.len() {
-            if check_thunk_slot(mapped_image, rva as i64, exports).is_some() {
+        while rva + ptr_usize <= mapped_image.len() {
+            if check_thunk_slot(mapped_image, rva as i64, is_64, image_base, exports, reader)
+                .is_some()
+            {
                 seed_slots.push(rva as u32);
             }
-            rva += 8;
+            rva += ptr_usize;
         }
     }
 
@@ -423,22 +474,23 @@ pub fn scan_iat_thunks_with_oep(
         return DiscoveredIat::default();
     }
 
-    let mut resolved_slots: BTreeMap<u32, ResolvedExport> = BTreeMap::new();
+    let mut resolved_slots: BTreeMap<u32, (ResolvedExport, usize)> = BTreeMap::new();
     for seed in seed_slots {
-        if let Some(exp) = resolve_slot(mapped_image, seed, exports) {
-            resolved_slots.insert(seed, exp);
+        if let Some(res) = resolve_slot(mapped_image, seed, is_64, image_base, exports, reader) {
+            resolved_slots.insert(seed, res);
         }
         let mut cur = seed;
         let mut gap = 0u32;
-        while cur >= 8 {
-            cur -= 8;
+        while cur >= ptr_size {
+            cur -= ptr_size;
             if resolved_slots.contains_key(&cur) {
                 break;
             }
-            if let Some(exp) = resolve_slot(mapped_image, cur, exports) {
-                resolved_slots.insert(cur, exp);
+            if let Some(res) = resolve_slot(mapped_image, cur, is_64, image_base, exports, reader) {
+                resolved_slots.insert(cur, res);
                 gap = 0;
-            } else if gap < 4 && read_u64_le(mapped_image, cur as usize).unwrap_or(1) == 0 {
+            } else if gap < 4 && read_slot_ptr(mapped_image, cur as usize, is_64).unwrap_or(1) == 0
+            {
                 gap += 1;
             } else {
                 break;
@@ -446,15 +498,16 @@ pub fn scan_iat_thunks_with_oep(
         }
         let mut cur = seed;
         let mut gap = 0u32;
-        while (cur as usize).saturating_add(16) <= mapped_image.len() {
-            cur = cur.saturating_add(8);
+        while (cur as usize).saturating_add(ptr_usize * 2) <= mapped_image.len() {
+            cur = cur.saturating_add(ptr_size);
             if resolved_slots.contains_key(&cur) {
                 break;
             }
-            if let Some(exp) = resolve_slot(mapped_image, cur, exports) {
-                resolved_slots.insert(cur, exp);
+            if let Some(res) = resolve_slot(mapped_image, cur, is_64, image_base, exports, reader) {
+                resolved_slots.insert(cur, res);
                 gap = 0;
-            } else if gap < 4 && read_u64_le(mapped_image, cur as usize).unwrap_or(1) == 0 {
+            } else if gap < 4 && read_slot_ptr(mapped_image, cur as usize, is_64).unwrap_or(1) == 0
+            {
                 gap += 1;
             } else {
                 break;
@@ -466,18 +519,18 @@ pub fn scan_iat_thunks_with_oep(
         return DiscoveredIat::default();
     }
 
-    let mut clusters: Vec<Vec<(u32, ResolvedExport)>> = Vec::new();
-    for (rva, exp) in resolved_slots {
+    let mut clusters: Vec<Vec<(u32, ResolvedExport, usize)>> = Vec::new();
+    for (rva, (exp, hops)) in resolved_slots {
         let same_cluster = clusters
             .last()
             .and_then(|c| c.last())
-            .is_some_and(|(prev_rva, _)| rva.saturating_sub(*prev_rva) <= 0x400);
+            .is_some_and(|(prev_rva, _, _)| rva.saturating_sub(*prev_rva) <= 0x400);
         if same_cluster {
             if let Some(c) = clusters.last_mut() {
-                c.push((rva, exp));
+                c.push((rva, exp, hops));
             }
         } else {
-            clusters.push(vec![(rva, exp)]);
+            clusters.push(vec![(rva, exp, hops)]);
         }
     }
 
@@ -489,10 +542,14 @@ pub fn scan_iat_thunks_with_oep(
     let mut groups: Vec<ReconstructedDll> = Vec::new();
     let mut min_rva = u32::MAX;
     let mut max_end_rva = 0u32;
+    let mut trampoline_hops_resolved = 0usize;
 
-    for (rva, exp) in primary_cluster {
+    for (rva, exp, hops) in primary_cluster {
         min_rva = min_rva.min(rva);
-        max_end_rva = max_end_rva.max(rva.saturating_add(8));
+        max_end_rva = max_end_rva.max(rva.saturating_add(ptr_size));
+        if hops > 0 {
+            trampoline_hops_resolved += 1;
+        }
 
         let thunk = ReconstructedThunk {
             thunk_rva: rva,
@@ -507,7 +564,8 @@ pub fn scan_iat_thunks_with_oep(
                 .last()
                 .map(|t| t.thunk_rva)
                 .unwrap_or(g.first_thunk_rva);
-            g.dll_name.eq_ignore_ascii_case(&exp.dll_name) && rva == last_rva.saturating_add(8)
+            g.dll_name.eq_ignore_ascii_case(&exp.dll_name)
+                && rva == last_rva.saturating_add(ptr_size)
         });
 
         if can_extend {
@@ -530,25 +588,165 @@ pub fn scan_iat_thunks_with_oep(
         iat_start_rva: if min_rva == u32::MAX { 0 } else { min_rva },
         iat_size: max_end_rva.saturating_sub(if min_rva == u32::MAX { 0 } else { min_rva }),
         code_xrefs_found,
+        trampoline_hops_resolved,
     }
 }
 
-fn check_thunk_slot(mapped: &[u8], target: i64, exports: &ExportIndex) -> Option<u32> {
-    if target < 0x100 || target as usize + 8 > mapped.len() {
+fn read_slot_ptr(mapped: &[u8], off: usize, is_64: bool) -> Result<u64, String> {
+    if is_64 {
+        read_u64_le(mapped, off)
+    } else {
+        read_u32_le(mapped, off).map(u64::from)
+    }
+}
+
+fn read_va_bytes(
+    va: u64,
+    len: usize,
+    image_base: u64,
+    mapped: &[u8],
+    reader: Option<&dyn ProcessMemoryReader>,
+) -> Option<Vec<u8>> {
+    if va >= image_base {
+        let rva = (va - image_base) as usize;
+        if rva < mapped.len() {
+            let end = rva.saturating_add(len).min(mapped.len());
+            if end > rva {
+                return Some(mapped[rva..end].to_vec());
+            }
+        }
+    }
+    reader.and_then(|r| {
+        let bytes = r.read_bytes(va, len);
+        (!bytes.is_empty() && bytes.iter().any(|&b| b != 0)).then_some(bytes)
+    })
+}
+
+pub fn decode_trampoline_hop(
+    va: u64,
+    bytes: &[u8],
+    is_64: bool,
+    image_base: u64,
+    mapped: &[u8],
+    reader: Option<&dyn ProcessMemoryReader>,
+) -> Option<u64> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    match bytes[0] {
+        0xE9 if bytes.len() >= 5 => {
+            let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as i64;
+            Some(va.wrapping_add(5).wrapping_add(rel as u64))
+        }
+        0xEB => {
+            let rel = (bytes[1] as i8) as i64;
+            Some(va.wrapping_add(2).wrapping_add(rel as u64))
+        }
+        0xFF if bytes.len() >= 6 && bytes[1] == 0x25 => {
+            let disp = i32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+            let ptr_va = if is_64 {
+                va.wrapping_add(6).wrapping_add(i64::from(disp) as u64)
+            } else {
+                u64::from(disp as u32)
+            };
+            let ptr_len = if is_64 { 8 } else { 4 };
+            let ptr_bytes = read_va_bytes(ptr_va, ptr_len, image_base, mapped, reader)?;
+            read_slot_ptr(&ptr_bytes, 0, is_64).ok()
+        }
+        0x48 if is_64
+            && bytes.len() >= 12
+            && bytes[1] == 0xB8
+            && bytes[10] == 0xFF
+            && bytes[11] == 0xE0 =>
+        {
+            read_u64_le(bytes, 2).ok()
+        }
+        0x48 if is_64
+            && bytes.len() >= 9
+            && bytes[1] == 0x8B
+            && bytes[2] == 0x05
+            && bytes[7] == 0xFF
+            && bytes[8] == 0xE0 =>
+        {
+            let disp = i32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]) as i64;
+            let ptr_va = va.wrapping_add(7).wrapping_add(disp as u64);
+            let ptr_bytes = read_va_bytes(ptr_va, 8, image_base, mapped, reader)?;
+            read_u64_le(&ptr_bytes, 0).ok()
+        }
+        0x49 if is_64
+            && bytes.len() >= 13
+            && (bytes[1] == 0xBA || bytes[1] == 0xBB)
+            && bytes[10] == 0x41
+            && bytes[11] == 0xFF
+            && ((bytes[1] == 0xBA && bytes[12] == 0xE2)
+                || (bytes[1] == 0xBB && bytes[12] == 0xE3)) =>
+        {
+            read_u64_le(bytes, 2).ok()
+        }
+        0x68 if bytes.len() >= 6 && bytes[5] == 0xC3 => {
+            let imm = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+            Some(u64::from(imm))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_va_with_trampolines(
+    start_va: u64,
+    is_64: bool,
+    image_base: u64,
+    mapped: &[u8],
+    exports: &ExportIndex,
+    reader: Option<&dyn ProcessMemoryReader>,
+) -> Option<(ResolvedExport, usize)> {
+    if start_va < 0x10000 {
+        return None;
+    }
+    if let Some(exp) = exports.resolve(start_va) {
+        return Some((exp.clone(), 0));
+    }
+    let mut cur_va = start_va;
+    for hop in 1..=3usize {
+        let stub = read_va_bytes(cur_va, 16, image_base, mapped, reader)?;
+        let next_va = decode_trampoline_hop(cur_va, &stub, is_64, image_base, mapped, reader)?;
+        if next_va == cur_va || next_va < 0x10000 {
+            break;
+        }
+        if let Some(exp) = exports.resolve(next_va) {
+            return Some((exp.clone(), hop));
+        }
+        cur_va = next_va;
+    }
+    None
+}
+
+fn check_thunk_slot(
+    mapped: &[u8],
+    target: i64,
+    is_64: bool,
+    image_base: u64,
+    exports: &ExportIndex,
+    reader: Option<&dyn ProcessMemoryReader>,
+) -> Option<u32> {
+    let ptr_usize = if is_64 { 8 } else { 4 };
+    if target < 0x100 || target as usize + ptr_usize > mapped.len() {
         return None;
     }
     let rva = target as u32;
-    let ptr_va = read_u64_le(mapped, rva as usize).ok()?;
-    if exports.resolve(ptr_va).is_some() {
-        Some(rva)
-    } else {
-        None
-    }
+    let ptr_va = read_slot_ptr(mapped, rva as usize, is_64).ok()?;
+    resolve_va_with_trampolines(ptr_va, is_64, image_base, mapped, exports, reader).map(|_| rva)
 }
 
-fn resolve_slot(mapped: &[u8], rva: u32, exports: &ExportIndex) -> Option<ResolvedExport> {
-    let ptr_va = read_u64_le(mapped, rva as usize).ok()?;
-    exports.resolve(ptr_va).cloned()
+fn resolve_slot(
+    mapped: &[u8],
+    rva: u32,
+    is_64: bool,
+    image_base: u64,
+    exports: &ExportIndex,
+    reader: Option<&dyn ProcessMemoryReader>,
+) -> Option<(ResolvedExport, usize)> {
+    let ptr_va = read_slot_ptr(mapped, rva as usize, is_64).ok()?;
+    resolve_va_with_trampolines(ptr_va, is_64, image_base, mapped, exports, reader)
 }
 
 #[derive(Debug, Clone)]
@@ -567,9 +765,7 @@ pub fn append_rebuilt_iat_section(
         return Err("No discovered imports to rebuild".to_string());
     }
     let layout = PeLayout::parse(pe_bytes)?;
-    if !layout.is_pe64 {
-        return Err("IAT section builder supports PE32+ (x64) images only".to_string());
-    }
+    let ptr_usize = if layout.is_pe64 { 8usize } else { 4usize };
 
     let new_sec_header_off = layout.section_table_offset + usize::from(layout.num_sections) * 40;
     let first_raw_off = layout
@@ -604,9 +800,9 @@ pub fn append_rebuilt_iat_section(
 
     let desc_count = discovered.groups.len() + 1;
     let desc_bytes = desc_count * 20;
-    let ilt_start = align_up_usize(desc_bytes, 8);
+    let ilt_start = align_up_usize(desc_bytes, ptr_usize);
     let total_ilt_slots: usize = discovered.groups.iter().map(|g| g.thunks.len() + 1).sum();
-    let str_start = ilt_start + total_ilt_slots * 8;
+    let str_start = ilt_start + total_ilt_slots * ptr_usize;
 
     let mut payload = vec![0u8; str_start];
     let mut ilt_cursor = ilt_start;
@@ -620,22 +816,38 @@ pub fn append_rebuilt_iat_section(
         let dll_name_rva = sec_va.saturating_add(dll_name_off as u32);
 
         for thunk in &group.thunks {
-            let ilt_entry: u64 = if let Some(ref sym) = thunk.name {
-                if payload.len() % 2 != 0 {
+            if layout.is_pe64 {
+                let ilt_entry: u64 = if let Some(ref sym) = thunk.name {
+                    if payload.len() % 2 != 0 {
+                        payload.push(0);
+                    }
+                    let ibn_off = payload.len();
+                    payload.extend_from_slice(&thunk.ordinal.to_le_bytes());
+                    payload.extend_from_slice(sym.as_bytes());
                     payload.push(0);
-                }
-                let ibn_off = payload.len();
-                payload.extend_from_slice(&thunk.ordinal.to_le_bytes());
-                payload.extend_from_slice(sym.as_bytes());
-                payload.push(0);
-                u64::from(sec_va.saturating_add(ibn_off as u32))
+                    u64::from(sec_va.saturating_add(ibn_off as u32))
+                } else {
+                    (1u64 << 63) | u64::from(thunk.ordinal)
+                };
+                payload[ilt_cursor..ilt_cursor + 8].copy_from_slice(&ilt_entry.to_le_bytes());
             } else {
-                (1u64 << 63) | u64::from(thunk.ordinal)
-            };
-            payload[ilt_cursor..ilt_cursor + 8].copy_from_slice(&ilt_entry.to_le_bytes());
-            ilt_cursor += 8;
+                let ilt_entry: u32 = if let Some(ref sym) = thunk.name {
+                    if payload.len() % 2 != 0 {
+                        payload.push(0);
+                    }
+                    let ibn_off = payload.len();
+                    payload.extend_from_slice(&thunk.ordinal.to_le_bytes());
+                    payload.extend_from_slice(sym.as_bytes());
+                    payload.push(0);
+                    sec_va.saturating_add(ibn_off as u32)
+                } else {
+                    (1u32 << 31) | u32::from(thunk.ordinal)
+                };
+                payload[ilt_cursor..ilt_cursor + 4].copy_from_slice(&ilt_entry.to_le_bytes());
+            }
+            ilt_cursor += ptr_usize;
         }
-        ilt_cursor += 8;
+        ilt_cursor += ptr_usize;
 
         let d_off = g_idx * 20;
         write_u32_le(&mut payload, d_off, ilt_rva);

@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./logo.svg" width="80" height="80" alt="kiwi-dump logo" />
   <h1>kiwi-dump</h1>
-  <p><strong>Windows x64 PE32+ memory forensics scanner, Auto-OEP unpacker, and IAT rebuilder</strong></p>
+  <p><strong>Windows PE32/PE32+ memory forensics scanner, Auto-OEP unpacker, and IAT rebuilder</strong></p>
   <p>
     <a href="https://github.com/Kxwie-Studios/kiwi-dump/releases/latest"><img src="https://img.shields.io/github/v/release/Kxwie-Studios/kiwi-dump?style=flat-square" alt="Release" /></a>
     <a href="https://github.com/Kxwie-Studios/kiwi-dump/actions"><img src="https://img.shields.io/github/actions/workflow/status/Kxwie-Studios/kiwi-dump/ci.yml?branch=main&style=flat-square" alt="CI" /></a>
@@ -24,10 +24,10 @@
 
 | Stage | Mechanism |
 | --- | --- |
-| Runtime-aware memory and thread scan | Detects loaded runtimes (`CLR`, `Chakra`, `V8`, `JVM`, `ShaderJIT`, `ATL`, `Native`) so clean Windows processes (`powershell.exe`, `explorer.exe`, `SearchHost.exe`, `TextInputHost.exe`) scan `Clean (0/100)` with JIT heaps and CLR write-barrier pages separated into `INFO`, while unbacked PE images, wiped headers, `gs:[0x60]` shellcode, unlinked PEB modules, and suspicious threads always alert `HIGH`. |
+| Runtime-aware memory and thread scan | Detects loaded runtimes (`CLR`, `Chakra`, `V8`, `JVM`, `ShaderJIT`, `ATL`, `Native`) so clean Windows processes scan `Clean (0/100)` with JIT heaps and CLR write-barrier pages separated into `INFO`, while unbacked PE images, wiped headers, `gs:[0x60]` shellcode, unlinked PEB modules, active `Dr0`-`Dr3` hardware-breakpoint hooks (`HARDWARE_BREAKPOINT_HOOK`), unbacked call-stack return frames (`UNBACKED_CALL_STACK`), and suspicious threads alert `HIGH`. |
 | Detour-resolving hook diffing | Relocates each on-disk PE via `DIR_BASERELOC`, masks IAT, delay-import, CFG dispatch pointers, and DVRT v1/v2 loader patches, skips ring-0 `IMAGE_SUBSYSTEM_NATIVE` resource views, classifies CLR self-patches as `INFO`, and decodes live `E9`/`E8`/`FF 25`/`mov rax, imm64; jmp rax` hooks to resolve exact detour target modules or unbacked addresses. |
-| Auto-OEP tracing | Launches a target under `DEBUG_ONLY_THIS_PROCESS` (with optional `--args`) using `VirtualProtect` and `VirtualAlloc` interception plus page-aligned `PAGE_GUARD` and Trap Flag re-arming (16,384 step budget), recording an ordered debugger event timeline and catching OEP in both in-image and reflective allocations. |
-| IAT reconstruction and unmapping | Resolves 4-pass multi-hop export forwarders and `api-ms-win-*` API sets, scans x86_64 RIP-relative thunks (`FF 15`, `FF 25`, `48/4C 8B [rip+disp32]`), synthesizes `.kiwiiat`, recalculates PE `CheckSum`, and validates through `pe_lens::analyze_bytes`. |
+| Auto-OEP tracing | Launches a target under `DEBUG_ONLY_THIS_PROCESS` (with optional `--args` and `--hwbp` `Dr0` mode) using `VirtualProtect`, `VirtualAlloc`, and `ntdll` (`NtProtectVirtualMemory`, `NtAllocateVirtualMemory`, `NtMapViewOfSection`) interception plus page-aligned `PAGE_GUARD` and Trap Flag re-arming (16,384 step budget), recording an ordered debugger event timeline and catching OEP in both in-image and reflective allocations. |
+| IAT reconstruction and unmapping | Resolves 4-pass multi-hop export forwarders, `api-ms-win-*` API sets, and 1-to-3 hop IAT trampoline stubs (`E9`, `EB`, `FF 25`, `mov rax/r10/r11, imm64; jmp reg`, `push+ret`), scans both PE32+ RIP-relative and PE32 WOW64 thunks, synthesizes `.kiwiiat`, recalculates PE `CheckSum`, and validates through `pe_lens::analyze_bytes` (`v2.6.0`). |
 | Diffing and YARA export | Pins a baseline scan to diff new executable allocations, protection escalations (`RW- -> RWX`), actionable hooks, and threads, and generates relocation-safe YARA rules from actionable findings only. |
 
 ### Workstation UI
@@ -56,6 +56,7 @@ kiwi-dump dump 4812 --out dumped.exe
 
 # Launch a packed binary under the Win32 debugger, catch OEP, dump, and rebuild IAT
 kiwi-dump trace packed.exe --mode oep --args "--test" --out unpacked.exe --json
+kiwi-dump trace packed.exe --oep 0x1000 --hwbp --out unpacked.exe
 
 # Offline memory-dump unmapper (Windows, Linux, and macOS)
 kiwi-dump rebuild raw_mem.bin --oep 0x1000 --out fixed.exe --json

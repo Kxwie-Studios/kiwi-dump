@@ -520,6 +520,7 @@ fn handle_connection(
                 rebuild_iat: req.rebuild_iat.unwrap_or(true),
                 timeout_ms: req.timeout_ms.unwrap_or(8000).clamp(1000, 60_000),
                 args: req.args.filter(|s| !s.trim().is_empty()),
+                use_hwbp: false,
                 rebuild: RebuildOptions {
                     compact: req.compact.unwrap_or(false),
                     ..RebuildOptions::default()

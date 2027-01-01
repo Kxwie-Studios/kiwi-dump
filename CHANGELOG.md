@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.3.0
+
+- Added 1-to-3 hop IAT trampoline stub resolution (`E9`, `EB`, `FF 25`, `mov rax/r10/r11, imm64; jmp reg`, `mov rax, [rip+disp32]; jmp rax`, `push imm32; ret`) to `scan_iat_thunks_with_reader` and wired live process memory reading into `dump` and `trace`, plus 32-bit PE32 (WOW64) IAT scanning and `.kiwiiat` synthesis.
+- Added thread hardware-breakpoint (`Dr0`-`Dr3` / `Dr7`) detection (`HARDWARE_BREAKPOINT_HOOK`) resolving debug-register targets against loaded exports (AMSI/ETW/ntdll hooks) and frame-pointer call-stack forensics (`UNBACKED_CALL_STACK`) verifying x64 call-site returns into unbacked executable memory.
+- Added `ntdll.dll` native-API interception (`NtProtectVirtualMemory`, `NtAllocateVirtualMemory`, `NtMapViewOfSection`) alongside `VirtualProtect`/`VirtualAlloc` in `AutoOep`, plus opt-in `Dr0` hardware-breakpoint OEP trapping (`--hwbp`) for CRC-checked targets.
+- Updated `pe-lens` dependency to `v2.6.0` (`iced-x86` disassembly engine).
+
 ## v1.2.0
 
 - Added process runtime profiling (`CLR`, `Chakra`, `V8`, `JVM`, `ShaderJIT`, `ATL`, `Native`) to separate expected JIT code heaps, ATL thunk pages, and CLR write-barrier self-patches into `INFO` (`runtime_noise`), eliminating false positives on clean Windows 11 processes (`powershell.exe`, `explorer.exe`, `SearchHost.exe`, `TextInputHost.exe` all scan `Clean 0/100`) while still flagging unbacked PE images, wiped headers, `gs:[0x60]` shellcode, and real hooks as `HIGH`.

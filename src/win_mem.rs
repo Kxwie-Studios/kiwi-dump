@@ -12,6 +12,8 @@ pub struct RawThreadSample {
     pub tid: u32,
     pub start_address: u64,
     pub current_rip: Option<u64>,
+    pub hw_breakpoints: Vec<u64>,
+    pub stack_frames: Vec<u64>,
 }
 
 #[cfg(windows)]
@@ -184,7 +186,7 @@ mod imp {
         }
 
         pub fn enumerate_threads(&self) -> Vec<RawThreadSample> {
-            enumerate_process_threads(self.pid, self.is_64())
+            enumerate_process_threads(self.handle.0, self.pid, self.is_64())
         }
 
         pub fn has_private_exec_pages(&self, base: u64, size: usize) -> bool {
@@ -574,7 +576,11 @@ mod imp {
         m
     }
 
-    pub fn enumerate_process_threads(pid: u32, is_64: bool) -> Vec<RawThreadSample> {
+    pub fn enumerate_process_threads(
+        proc_handle: HANDLE,
+        pid: u32,
+        is_64: bool,
+    ) -> Vec<RawThreadSample> {
         type NtQueryInfoThreadFn =
             unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
 
@@ -623,24 +629,36 @@ mod imp {
                         }
                     }
 
-                    let current_rip = if is_64 {
+                    let mut current_rip = None;
+                    let mut hw_breakpoints = Vec::new();
+                    let mut stack_frames = Vec::new();
+
+                    if is_64 {
                         #[repr(C, align(16))]
                         struct AlignedCtx(CONTEXT);
                         let mut ctx = AlignedCtx(CONTEXT::default());
-                        ctx.0.ContextFlags = CONTEXT_FLAGS(0x0010_0001);
+                        ctx.0.ContextFlags = CONTEXT_FLAGS(0x0010_0013);
                         if unsafe { GetThreadContext(th, &mut ctx.0) }.is_ok() {
-                            Some(ctx.0.Rip)
-                        } else {
-                            None
+                            current_rip = Some(ctx.0.Rip);
+                            let dr_regs = [ctx.0.Dr0, ctx.0.Dr1, ctx.0.Dr2, ctx.0.Dr3];
+                            for (slot, &dr) in dr_regs.iter().enumerate() {
+                                let local_en = (ctx.0.Dr7 & (1u64 << (slot * 2))) != 0;
+                                let global_en = (ctx.0.Dr7 & (1u64 << (slot * 2 + 1))) != 0;
+                                if (local_en || global_en) && dr >= 0x10000 {
+                                    hw_breakpoints.push(dr);
+                                }
+                            }
+                            stack_frames =
+                                walk_thread_stack_frames(proc_handle, ctx.0.Rsp, ctx.0.Rbp);
                         }
-                    } else {
-                        None
-                    };
+                    }
 
                     out.push(RawThreadSample {
                         tid,
                         start_address: start_addr,
                         current_rip,
+                        hw_breakpoints,
+                        stack_frames,
                     });
                     if out.len() >= 128 {
                         break;
@@ -652,6 +670,71 @@ mod imp {
             }
         }
         out
+    }
+
+    fn walk_thread_stack_frames(proc_handle: HANDLE, rsp: u64, rbp: u64) -> Vec<u64> {
+        let mut frames = Vec::new();
+        let valid_user = |va: u64| (0x10000..0x0000_7FFF_FFFF_0000).contains(&va);
+        let read_u64 = |addr: u64| -> Option<u64> {
+            let mut buf = [0u8; 8];
+            let mut n = 0usize;
+            unsafe {
+                ReadProcessMemory(
+                    proc_handle,
+                    addr as *const c_void,
+                    buf.as_mut_ptr() as *mut c_void,
+                    8,
+                    Some(&mut n),
+                )
+                .ok()?;
+            }
+            (n == 8).then(|| u64::from_le_bytes(buf))
+        };
+
+        if valid_user(rsp) {
+            if let Some(top_ret) = read_u64(rsp) {
+                if valid_user(top_ret) {
+                    frames.push(top_ret);
+                }
+            }
+        }
+
+        let mut cur_rbp = rbp;
+        for _ in 0..12 {
+            if !valid_user(cur_rbp) || (cur_rbp & 7) != 0 {
+                break;
+            }
+            let mut pair = [0u8; 16];
+            let mut n = 0usize;
+            if unsafe {
+                ReadProcessMemory(
+                    proc_handle,
+                    cur_rbp as *const c_void,
+                    pair.as_mut_ptr() as *mut c_void,
+                    16,
+                    Some(&mut n),
+                )
+            }
+            .is_err()
+                || n != 16
+            {
+                break;
+            }
+            let next_rbp = u64::from_le_bytes([
+                pair[0], pair[1], pair[2], pair[3], pair[4], pair[5], pair[6], pair[7],
+            ]);
+            let ret_va = u64::from_le_bytes([
+                pair[8], pair[9], pair[10], pair[11], pair[12], pair[13], pair[14], pair[15],
+            ]);
+            if valid_user(ret_va) && !frames.contains(&ret_va) {
+                frames.push(ret_va);
+            }
+            if next_rbp <= cur_rbp || next_rbp.saturating_sub(cur_rbp) > 0x10000 {
+                break;
+            }
+            cur_rbp = next_rbp;
+        }
+        frames
     }
 
     pub fn module_has_private_pages(handle: HANDLE, base: u64, size: usize) -> bool {

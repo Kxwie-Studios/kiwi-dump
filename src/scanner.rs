@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::iat::{scan_iat_thunks_with_oep, DiscoveredIat, ExportIndex};
+use crate::iat::{scan_iat_thunks_with_reader, DiscoveredIat, ExportIndex};
 use crate::pe_format::{
     collect_iat_byte_mask, map_disk_image_and_relocate, parse_exports, read_u32_le, read_u64_le,
     PeLayout, DIR_IMPORT, IMAGE_DOS_SIGNATURE, IMAGE_NT_SIGNATURE,
@@ -738,6 +738,19 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
     let raw_threads = proc.enumerate_threads();
     let mut threads = Vec::with_capacity(raw_threads.len());
     let mut suspicious_threads = 0usize;
+    let mut hw_breakpoint_threads = 0usize;
+
+    let unbacked_exec_spans: Vec<(u64, u64)> = regions
+        .iter()
+        .filter(|r| {
+            r.executable
+                && r.mem_type != "IMAGE"
+                && r.mapped_module.is_none()
+                && !(has_atl && !r.writable && r.size <= 4096)
+                && !has_jit
+        })
+        .map(|r| (r.base, r.base.saturating_add(r.size)))
+        .collect();
 
     for rt in raw_threads {
         let owner = if rt.start_address != 0 {
@@ -776,10 +789,93 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
             .current_rip
             .is_some_and(|rip| rip != 0 && export_index.module_for_va(rip).is_none());
 
+        let hw_breakpoints: Vec<String> = rt
+            .hw_breakpoints
+            .iter()
+            .map(|&va| {
+                if let Some(exp) = export_index.resolve(va) {
+                    format!("{}!{} (0x{va:016x})", exp.dll_name, exp.display_api())
+                } else if let Some(m) = export_index.module_for_va(va) {
+                    format!("{}+0x{:x} (0x{va:016x})", m.name, va.saturating_sub(m.base))
+                } else {
+                    format!("0x{va:016x}")
+                }
+            })
+            .collect();
+
+        let unbacked_stack_frames: Vec<u64> = if !has_managed && !unbacked_exec_spans.is_empty() {
+            rt.stack_frames
+                .iter()
+                .copied()
+                .filter(|&ret_va| {
+                    export_index.module_for_va(ret_va).is_none()
+                        && unbacked_exec_spans
+                            .iter()
+                            .any(|&(lo, hi)| ret_va >= lo && ret_va < hi)
+                        && is_preceded_by_x64_call(&proc, ret_va)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut suspicious = false;
         let mut reason = None;
 
-        if rt.start_address != 0 && owner.is_none() {
+        if !hw_breakpoints.is_empty() {
+            hw_breakpoint_threads += 1;
+            suspicious = true;
+            reason = Some(format!(
+                "Active hardware breakpoint(s) in Dr0-Dr3: {}",
+                hw_breakpoints.join(", ")
+            ));
+            anomalies.push(Anomaly {
+                severity: "HIGH".to_string(),
+                kind: "HARDWARE_BREAKPOINT_HOOK".to_string(),
+                address: rt.hw_breakpoints[0],
+                size: 0,
+                module: export_index
+                    .module_for_va(rt.hw_breakpoints[0])
+                    .map(|m| m.name.clone()),
+                entropy: None,
+                summary: format!(
+                    "TID {} has {} active Dr0-Dr3 hardware breakpoint(s): {}",
+                    rt.tid,
+                    hw_breakpoints.len(),
+                    hw_breakpoints.join(", ")
+                ),
+                details: "Hardware debug register hook (possible VEH/AMSI/ETW bypass)".to_string(),
+                disasm_preview: Vec::new(),
+                ioc_strings: Vec::new(),
+                sample_hex: None,
+            });
+        } else if !unbacked_stack_frames.is_empty() {
+            suspicious = true;
+            reason = Some(format!(
+                "Call stack contains {} unbacked executable return address(es) (first 0x{:016x})",
+                unbacked_stack_frames.len(),
+                unbacked_stack_frames[0]
+            ));
+            anomalies.push(Anomaly {
+                severity: "HIGH".to_string(),
+                kind: "UNBACKED_CALL_STACK".to_string(),
+                address: unbacked_stack_frames[0],
+                size: 0,
+                module: None,
+                entropy: None,
+                summary: format!(
+                    "TID {} call stack returns into unbacked executable memory at 0x{:016x}",
+                    rt.tid, unbacked_stack_frames[0]
+                ),
+                details: format!(
+                    "{} unbacked frame(s) captured on stack walk",
+                    unbacked_stack_frames.len()
+                ),
+                disasm_preview: Vec::new(),
+                ioc_strings: Vec::new(),
+                sample_hex: None,
+            });
+        } else if rt.start_address != 0 && owner.is_none() {
             suspicious = true;
             reason = Some("Thread start address is outside any mapped image module".to_string());
         } else if rip_unbacked && !has_managed {
@@ -800,36 +896,38 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
 
         if suspicious {
             suspicious_threads += 1;
-            anomalies.push(Anomaly {
-                severity: "HIGH".to_string(),
-                kind: if owner.is_none() && rt.start_address != 0 {
-                    "UNBACKED_THREAD_START"
-                } else {
-                    "SUSPICIOUS_THREAD"
-                }
-                .to_string(),
-                address: if rt.start_address != 0 {
-                    rt.start_address
-                } else {
-                    rt.current_rip.unwrap_or(0)
-                },
-                size: 0,
-                module: owner.clone(),
-                entropy: None,
-                summary: format!(
-                    "TID {} start=0x{:016x}: {}",
-                    rt.tid,
-                    rt.start_address,
-                    reason.as_deref().unwrap_or("suspicious thread state")
-                ),
-                details: match rt.current_rip {
-                    Some(rip) => format!("Current RIP 0x{rip:016x}"),
-                    None => "Thread context unavailable".to_string(),
-                },
-                disasm_preview: Vec::new(),
-                ioc_strings: Vec::new(),
-                sample_hex: None,
-            });
+            if hw_breakpoints.is_empty() && unbacked_stack_frames.is_empty() {
+                anomalies.push(Anomaly {
+                    severity: "HIGH".to_string(),
+                    kind: if owner.is_none() && rt.start_address != 0 {
+                        "UNBACKED_THREAD_START"
+                    } else {
+                        "SUSPICIOUS_THREAD"
+                    }
+                    .to_string(),
+                    address: if rt.start_address != 0 {
+                        rt.start_address
+                    } else {
+                        rt.current_rip.unwrap_or(0)
+                    },
+                    size: 0,
+                    module: owner.clone(),
+                    entropy: None,
+                    summary: format!(
+                        "TID {} start=0x{:016x}: {}",
+                        rt.tid,
+                        rt.start_address,
+                        reason.as_deref().unwrap_or("suspicious thread state")
+                    ),
+                    details: match rt.current_rip {
+                        Some(rip) => format!("Current RIP 0x{rip:016x}"),
+                        None => "Thread context unavailable".to_string(),
+                    },
+                    disasm_preview: Vec::new(),
+                    ioc_strings: Vec::new(),
+                    sample_hex: None,
+                });
+            }
         }
 
         threads.push(ThreadFinding {
@@ -839,6 +937,8 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
             owner_module: owner,
             start_symbol,
             rip_symbol,
+            hw_breakpoints,
+            unbacked_stack_frames,
             suspicious,
             reason,
         });
@@ -884,6 +984,7 @@ pub fn scan_process(pid: u32) -> Result<ScanReport, String> {
             inline_hooks: actionable_hooks,
             iat_hooks: iat_hooks.len(),
             suspicious_threads,
+            hw_breakpoint_threads,
             unlinked_modules,
             high_severity,
             medium_severity,
@@ -938,9 +1039,16 @@ pub fn dump_process_image(
     let mapped_dump = proc.read_bytes(target_base, dump_size);
     let dump_layout = PeLayout::parse(&mapped_dump)?;
 
-    let discovered_iat = if rebuild_iat && dump_layout.is_pe64 {
+    let discovered_iat = if rebuild_iat {
         let exports = build_live_export_index(&proc, &modules, target_base);
-        scan_iat_thunks_with_oep(&mapped_dump, &dump_layout, &exports, opts.oep_rva)
+        scan_iat_thunks_with_reader(
+            &mapped_dump,
+            &dump_layout,
+            &exports,
+            opts.oep_rva,
+            target_base,
+            Some(&proc),
+        )
     } else {
         DiscoveredIat::default()
     };
@@ -978,6 +1086,32 @@ pub fn build_live_export_index(
     }
     index.finalize_forwarders();
     index
+}
+
+fn is_preceded_by_x64_call(proc: &dyn ProcessMemoryReader, ret_va: u64) -> bool {
+    if ret_va < 0x10008 {
+        return false;
+    }
+    let pre = proc.read_bytes(ret_va - 7, 7);
+    if pre.len() < 7 {
+        return false;
+    }
+    if pre[2] == 0xE8 {
+        return true;
+    }
+    if pre[1] == 0xFF && matches!(pre[2], 0x10..=0x17) {
+        return true;
+    }
+    if pre[5] == 0xFF && (0xD0..=0xD7).contains(&pre[6]) {
+        return true;
+    }
+    if pre[4] == 0x41 && pre[5] == 0xFF && (0xD0..=0xD7).contains(&pre[6]) {
+        return true;
+    }
+    if pre[3] == 0xFF && (0x50..=0x57).contains(&pre[4]) {
+        return true;
+    }
+    false
 }
 
 fn detect_pe_header(sample: &[u8]) -> bool {

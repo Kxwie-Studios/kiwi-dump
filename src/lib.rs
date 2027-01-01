@@ -67,6 +67,10 @@ pub struct ThreadFinding {
     pub start_symbol: Option<String>,
     #[serde(default)]
     pub rip_symbol: Option<String>,
+    #[serde(default)]
+    pub hw_breakpoints: Vec<String>,
+    #[serde(default)]
+    pub unbacked_stack_frames: Vec<u64>,
     pub suspicious: bool,
     pub reason: Option<String>,
 }
@@ -126,6 +130,8 @@ pub struct ScanSummary {
     pub inline_hooks: usize,
     pub iat_hooks: usize,
     pub suspicious_threads: usize,
+    #[serde(default)]
+    pub hw_breakpoint_threads: usize,
     pub unlinked_modules: usize,
     pub high_severity: usize,
     pub medium_severity: usize,

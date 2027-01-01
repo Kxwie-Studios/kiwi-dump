@@ -153,7 +153,7 @@ pub fn rebuild_pe_from_memory(
     let mut iat_thunks = 0usize;
 
     if let Some(iat) = discovered_iat {
-        if !iat.groups.is_empty() && rebuilt_layout.is_pe64 {
+        if !iat.groups.is_empty() {
             match append_rebuilt_iat_section(&mut out, iat) {
                 Ok(summary) => {
                     iat_rebuilt = true;

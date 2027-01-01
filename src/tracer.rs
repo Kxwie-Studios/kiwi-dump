@@ -16,6 +16,7 @@ pub struct TraceOptions {
     pub rebuild_iat: bool,
     pub timeout_ms: u64,
     pub args: Option<String>,
+    pub use_hwbp: bool,
     pub rebuild: RebuildOptions,
 }
 
@@ -26,6 +27,7 @@ impl Default for TraceOptions {
             rebuild_iat: true,
             timeout_ms: 8000,
             args: None,
+            use_hwbp: false,
             rebuild: RebuildOptions::default(),
         }
     }
@@ -68,7 +70,7 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
         STARTUPINFOW,
     };
 
-    use crate::iat::scan_iat_thunks_with_oep;
+    use crate::iat::scan_iat_thunks_with_reader;
     use crate::pe_format::{read_u64_le, PeLayout};
     use crate::rebuilder::rebuild_pe_from_memory;
     use crate::safety::check_trace_path_allowed;
@@ -163,15 +165,26 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
     let mut child_exited = false;
     let mut bp_addr: Option<u64> = None;
     let mut bp_orig_byte: u8 = 0;
+    let mut hwbp_addr: Option<u64> = None;
+    let mut hwbp_stage_bp: Option<(u64, u8, u64)> = None;
     let mut vp_bp_addr: Option<u64> = None;
     let mut vp_orig_byte: u8 = 0;
     let mut va_bp_addr: Option<u64> = None;
     let mut va_orig_byte: u8 = 0;
+    let mut ntpv_bp_addr: Option<u64> = None;
+    let mut ntpv_orig_byte: u8 = 0;
+    let mut ntav_bp_addr: Option<u64> = None;
+    let mut ntav_orig_byte: u8 = 0;
+    let mut ntmv_bp_addr: Option<u64> = None;
+    let mut ntmv_orig_byte: u8 = 0;
 
     #[derive(Clone, Copy)]
     enum PendingRetKind {
         VirtualProtect { gva: u64, gsz: u64 },
         VirtualAlloc { gsz: u64 },
+        NtProtect { base_ptr: u64, size_ptr: u64 },
+        NtAlloc { base_ptr: u64, size_ptr: u64 },
+        NtMapView { base_ptr: u64, size_ptr: u64 },
     }
     let mut pending_ret_bps: HashMap<u32, (u64, u8, PendingRetKind)> = HashMap::new();
     let mut rearm_bp_on_step: HashMap<u32, u64> = HashMap::new();
@@ -308,10 +321,48 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                         };
                         if image_base != 0 && target_rva != 0 {
                             let target_va = image_base.saturating_add(u64::from(target_rva));
-                            if let Ok(orig) = set_int3(child.process, target_va) {
+                            if opts.use_hwbp && !matches!(opts.mode, TraceMode::AutoOep) {
+                                if let Some(rts_va) = find_module_export(
+                                    child.process,
+                                    &["ntdll.dll"],
+                                    "RtlUserThreadStart",
+                                ) {
+                                    if let Ok(orig) = set_int3(child.process, rts_va) {
+                                        hwbp_stage_bp = Some((rts_va, orig, target_va));
+                                        push_event(format!(
+                                            "Staged Dr0 hardware breakpoint at RtlUserThreadStart -> 0x{target_va:016x}"
+                                        ));
+                                    }
+                                }
+                                if hwbp_stage_bp.is_none() {
+                                    if set_thread_hwbp(ev.dwThreadId, target_va).is_ok() {
+                                        hwbp_addr = Some(target_va);
+                                    } else if let Ok(orig) = set_int3(child.process, target_va) {
+                                        bp_addr = Some(target_va);
+                                        bp_orig_byte = orig;
+                                    }
+                                }
+                            } else if let Ok(orig) = set_int3(child.process, target_va) {
                                 bp_addr = Some(target_va);
                                 bp_orig_byte = orig;
                             }
+                        }
+                    } else if let Some((rts_va, rts_orig, target_va)) = hwbp_stage_bp {
+                        if exc_addr == rts_va {
+                            let _ = restore_int3(child.process, rts_va, rts_orig);
+                            let _ = rewind_rip_one(ev.dwThreadId);
+                            hwbp_stage_bp = None;
+                            if set_thread_hwbp(ev.dwThreadId, target_va).is_ok() {
+                                hwbp_addr = Some(target_va);
+                                push_event(format!(
+                                    "Armed Dr0 hardware breakpoint at 0x{target_va:016x}"
+                                ));
+                            } else if let Ok(orig) = set_int3(child.process, target_va) {
+                                bp_addr = Some(target_va);
+                                bp_orig_byte = orig;
+                            }
+                        } else {
+                            continue_status = DBG_EXCEPTION_NOT_HANDLED;
                         }
                     } else if bp_addr == Some(exc_addr) {
                         let _ = restore_int3(child.process, exc_addr, bp_orig_byte);
@@ -359,6 +410,36 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                                         if let Ok(orig) = set_int3(child.process, va_va) {
                                             va_bp_addr = Some(va_va);
                                             va_orig_byte = orig;
+                                        }
+                                    }
+                                    if let Some(ntpv_va) = find_module_export(
+                                        child.process,
+                                        &["ntdll.dll"],
+                                        "NtProtectVirtualMemory",
+                                    ) {
+                                        if let Ok(orig) = set_int3(child.process, ntpv_va) {
+                                            ntpv_bp_addr = Some(ntpv_va);
+                                            ntpv_orig_byte = orig;
+                                        }
+                                    }
+                                    if let Some(ntav_va) = find_module_export(
+                                        child.process,
+                                        &["ntdll.dll"],
+                                        "NtAllocateVirtualMemory",
+                                    ) {
+                                        if let Ok(orig) = set_int3(child.process, ntav_va) {
+                                            ntav_bp_addr = Some(ntav_va);
+                                            ntav_orig_byte = orig;
+                                        }
+                                    }
+                                    if let Some(ntmv_va) = find_module_export(
+                                        child.process,
+                                        &["ntdll.dll"],
+                                        "NtMapViewOfSection",
+                                    ) {
+                                        if let Ok(orig) = set_int3(child.process, ntmv_va) {
+                                            ntmv_bp_addr = Some(ntmv_va);
+                                            ntmv_orig_byte = orig;
                                         }
                                     }
                                 } else {
@@ -441,6 +522,124 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                             }
                             let _ = write_thread_context(ev.dwThreadId, &ctx);
                         }
+                    } else if ntpv_bp_addr == Some(exc_addr) {
+                        let _ = restore_int3(child.process, exc_addr, ntpv_orig_byte);
+                        if let Ok(mut ctx) = read_thread_context(ev.dwThreadId) {
+                            ctx.Rip = exc_addr;
+                            let base_ptr = ctx.Rdx;
+                            let size_ptr = ctx.R8;
+                            let new_prot = (ctx.R9 & 0xFF) as u32;
+                            let is_exec = matches!(new_prot, 0x10 | 0x20 | 0x40 | 0x80);
+                            let mut armed_ret = false;
+                            if is_exec && base_ptr != 0 && size_ptr != 0 {
+                                let ret_bytes = read_memory_resilient(child.process, ctx.Rsp, 8);
+                                if let Ok(ret_va) = read_u64_le(&ret_bytes, 0) {
+                                    if let Ok(ret_orig) = set_int3(child.process, ret_va) {
+                                        pending_ret_bps.insert(
+                                            ev.dwThreadId,
+                                            (
+                                                ret_va,
+                                                ret_orig,
+                                                PendingRetKind::NtProtect { base_ptr, size_ptr },
+                                            ),
+                                        );
+                                        armed_ret = true;
+                                    }
+                                }
+                            }
+                            if !armed_ret {
+                                ctx.EFlags |= 0x100;
+                                rearm_bp_on_step.insert(ev.dwThreadId, exc_addr);
+                            }
+                            let _ = write_thread_context(ev.dwThreadId, &ctx);
+                        }
+                    } else if ntav_bp_addr == Some(exc_addr) {
+                        let _ = restore_int3(child.process, exc_addr, ntav_orig_byte);
+                        if let Ok(mut ctx) = read_thread_context(ev.dwThreadId) {
+                            ctx.Rip = exc_addr;
+                            let base_ptr = ctx.Rdx;
+                            let size_ptr = ctx.R9;
+                            let prot_bytes = read_memory_resilient(
+                                child.process,
+                                ctx.Rsp.saturating_add(0x30),
+                                4,
+                            );
+                            let prot = u32::from_le_bytes([
+                                prot_bytes.first().copied().unwrap_or(0),
+                                prot_bytes.get(1).copied().unwrap_or(0),
+                                prot_bytes.get(2).copied().unwrap_or(0),
+                                prot_bytes.get(3).copied().unwrap_or(0),
+                            ]) & 0xFF;
+                            let is_exec = matches!(prot, 0x10 | 0x20 | 0x40 | 0x80);
+                            let mut armed_ret = false;
+                            if is_exec && base_ptr != 0 && size_ptr != 0 {
+                                let ret_bytes = read_memory_resilient(child.process, ctx.Rsp, 8);
+                                if let Ok(ret_va) = read_u64_le(&ret_bytes, 0) {
+                                    if let Ok(ret_orig) = set_int3(child.process, ret_va) {
+                                        pending_ret_bps.insert(
+                                            ev.dwThreadId,
+                                            (
+                                                ret_va,
+                                                ret_orig,
+                                                PendingRetKind::NtAlloc { base_ptr, size_ptr },
+                                            ),
+                                        );
+                                        armed_ret = true;
+                                    }
+                                }
+                            }
+                            if !armed_ret {
+                                ctx.EFlags |= 0x100;
+                                rearm_bp_on_step.insert(ev.dwThreadId, exc_addr);
+                            }
+                            let _ = write_thread_context(ev.dwThreadId, &ctx);
+                        }
+                    } else if ntmv_bp_addr == Some(exc_addr) {
+                        let _ = restore_int3(child.process, exc_addr, ntmv_orig_byte);
+                        if let Ok(mut ctx) = read_thread_context(ev.dwThreadId) {
+                            ctx.Rip = exc_addr;
+                            let base_ptr = ctx.R8;
+                            let size_ptr_bytes = read_memory_resilient(
+                                child.process,
+                                ctx.Rsp.saturating_add(0x38),
+                                8,
+                            );
+                            let size_ptr = read_u64_le(&size_ptr_bytes, 0).unwrap_or(0);
+                            let prot_bytes = read_memory_resilient(
+                                child.process,
+                                ctx.Rsp.saturating_add(0x50),
+                                4,
+                            );
+                            let prot = u32::from_le_bytes([
+                                prot_bytes.first().copied().unwrap_or(0),
+                                prot_bytes.get(1).copied().unwrap_or(0),
+                                prot_bytes.get(2).copied().unwrap_or(0),
+                                prot_bytes.get(3).copied().unwrap_or(0),
+                            ]) & 0xFF;
+                            let is_exec = matches!(prot, 0x10 | 0x20 | 0x40 | 0x80);
+                            let mut armed_ret = false;
+                            if is_exec && base_ptr != 0 && size_ptr != 0 {
+                                let ret_bytes = read_memory_resilient(child.process, ctx.Rsp, 8);
+                                if let Ok(ret_va) = read_u64_le(&ret_bytes, 0) {
+                                    if let Ok(ret_orig) = set_int3(child.process, ret_va) {
+                                        pending_ret_bps.insert(
+                                            ev.dwThreadId,
+                                            (
+                                                ret_va,
+                                                ret_orig,
+                                                PendingRetKind::NtMapView { base_ptr, size_ptr },
+                                            ),
+                                        );
+                                        armed_ret = true;
+                                    }
+                                }
+                            }
+                            if !armed_ret {
+                                ctx.EFlags |= 0x100;
+                                rearm_bp_on_step.insert(ev.dwThreadId, exc_addr);
+                            }
+                            let _ = write_thread_context(ev.dwThreadId, &ctx);
+                        }
                     } else if let Some((ret_va, ret_orig, kind)) =
                         pending_ret_bps.get(&ev.dwThreadId).copied()
                     {
@@ -500,6 +699,106 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                                         }
                                     }
                                 }
+                                PendingRetKind::NtProtect { base_ptr, size_ptr } => {
+                                    let b = read_memory_resilient(child.process, base_ptr, 8);
+                                    let s = read_memory_resilient(child.process, size_ptr, 8);
+                                    if let (Ok(gva), Ok(gsz)) =
+                                        (read_u64_le(&b, 0), read_u64_le(&s, 0))
+                                    {
+                                        let in_stub = gva >= ep_sec_range.0 && gva < ep_sec_range.1;
+                                        let already = guarded_ranges
+                                            .iter()
+                                            .any(|(a, _, _)| *a == (gva & !0xFFF));
+                                        if !in_stub && !already && gva >= 0x10000 {
+                                            if let Some((ava, asz)) = arm_guard_range(
+                                                child.process,
+                                                gva,
+                                                gsz.clamp(0x1000, 64 * 1024 * 1024),
+                                                &mut saved_prot,
+                                            ) {
+                                                push_event(format!(
+                                                    "NtProtectVirtualMemory exec -> PAGE_GUARD 0x{ava:016x} (0x{asz:x})"
+                                                ));
+                                                guarded_ranges.push((
+                                                    ava,
+                                                    asz,
+                                                    "nt_protect".to_string(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if let Some(va) = ntpv_bp_addr {
+                                        if let Ok(orig) = set_int3(child.process, va) {
+                                            ntpv_orig_byte = orig;
+                                        }
+                                    }
+                                }
+                                PendingRetKind::NtAlloc { base_ptr, size_ptr } => {
+                                    let b = read_memory_resilient(child.process, base_ptr, 8);
+                                    let s = read_memory_resilient(child.process, size_ptr, 8);
+                                    if let (Ok(gva), Ok(gsz)) =
+                                        (read_u64_le(&b, 0), read_u64_le(&s, 0))
+                                    {
+                                        let already = guarded_ranges
+                                            .iter()
+                                            .any(|(a, _, _)| *a == (gva & !0xFFF));
+                                        if !already && gva >= 0x10000 {
+                                            if let Some((ava, asz)) = arm_guard_range(
+                                                child.process,
+                                                gva,
+                                                gsz.clamp(0x1000, 64 * 1024 * 1024),
+                                                &mut saved_prot,
+                                            ) {
+                                                push_event(format!(
+                                                    "NtAllocateVirtualMemory exec -> PAGE_GUARD 0x{ava:016x} (0x{asz:x})"
+                                                ));
+                                                guarded_ranges.push((
+                                                    ava,
+                                                    asz,
+                                                    "nt_alloc".to_string(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if let Some(va) = ntav_bp_addr {
+                                        if let Ok(orig) = set_int3(child.process, va) {
+                                            ntav_orig_byte = orig;
+                                        }
+                                    }
+                                }
+                                PendingRetKind::NtMapView { base_ptr, size_ptr } => {
+                                    let b = read_memory_resilient(child.process, base_ptr, 8);
+                                    let s = read_memory_resilient(child.process, size_ptr, 8);
+                                    if let (Ok(gva), Ok(gsz)) =
+                                        (read_u64_le(&b, 0), read_u64_le(&s, 0))
+                                    {
+                                        let already = guarded_ranges
+                                            .iter()
+                                            .any(|(a, _, _)| *a == (gva & !0xFFF));
+                                        if !already && gva >= 0x10000 {
+                                            if let Some((ava, asz)) = arm_guard_range(
+                                                child.process,
+                                                gva,
+                                                gsz.clamp(0x1000, 64 * 1024 * 1024),
+                                                &mut saved_prot,
+                                            ) {
+                                                push_event(format!(
+                                                    "NtMapViewOfSection exec -> PAGE_GUARD 0x{ava:016x} (0x{asz:x})"
+                                                ));
+                                                guarded_ranges.push((
+                                                    ava,
+                                                    asz,
+                                                    "nt_map_view".to_string(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if let Some(va) = ntmv_bp_addr {
+                                        if let Ok(orig) = set_int3(child.process, va) {
+                                            ntmv_orig_byte = orig;
+                                        }
+                                    }
+                                }
                             }
                         } else {
                             continue_status = DBG_EXCEPTION_NOT_HANDLED;
@@ -508,6 +807,19 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                         continue_status = DBG_EXCEPTION_NOT_HANDLED;
                     }
                 } else if code == STATUS_SINGLE_STEP {
+                    if let Some(hw_va) = hwbp_addr {
+                        if let Ok(ctx) = read_thread_context(ev.dwThreadId) {
+                            if ctx.Rip == hw_va {
+                                let _ = clear_thread_hwbp(ev.dwThreadId);
+                                let oep = hw_va.saturating_sub(image_base) as u32;
+                                captured_oep_rva = Some(oep);
+                                trigger_reason =
+                                    format!("Dr0 hardware breakpoint hit at RVA 0x{oep:08x}");
+                                push_event(trigger_reason.clone());
+                                break;
+                            }
+                        }
+                    }
                     if let Some(bp_va) = rearm_bp_on_step.remove(&ev.dwThreadId) {
                         if vp_bp_addr == Some(bp_va) {
                             if let Ok(orig) = set_int3(child.process, bp_va) {
@@ -516,6 +828,18 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
                         } else if va_bp_addr == Some(bp_va) {
                             if let Ok(orig) = set_int3(child.process, bp_va) {
                                 va_orig_byte = orig;
+                            }
+                        } else if ntpv_bp_addr == Some(bp_va) {
+                            if let Ok(orig) = set_int3(child.process, bp_va) {
+                                ntpv_orig_byte = orig;
+                            }
+                        } else if ntav_bp_addr == Some(bp_va) {
+                            if let Ok(orig) = set_int3(child.process, bp_va) {
+                                ntav_orig_byte = orig;
+                            }
+                        } else if ntmv_bp_addr == Some(bp_va) {
+                            if let Ok(orig) = set_int3(child.process, bp_va) {
+                                ntmv_orig_byte = orig;
                             }
                         }
                     }
@@ -603,11 +927,23 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
     if let Some(bva) = bp_addr {
         let _ = restore_int3(child.process, bva, bp_orig_byte);
     }
+    if let Some((rts_va, rts_orig, _)) = hwbp_stage_bp {
+        let _ = restore_int3(child.process, rts_va, rts_orig);
+    }
     if let Some(vp_va) = vp_bp_addr {
         let _ = restore_int3(child.process, vp_va, vp_orig_byte);
     }
     if let Some(va_va) = va_bp_addr {
         let _ = restore_int3(child.process, va_va, va_orig_byte);
+    }
+    if let Some(va) = ntpv_bp_addr {
+        let _ = restore_int3(child.process, va, ntpv_orig_byte);
+    }
+    if let Some(va) = ntav_bp_addr {
+        let _ = restore_int3(child.process, va, ntav_orig_byte);
+    }
+    if let Some(va) = ntmv_bp_addr {
+        let _ = restore_int3(child.process, va, ntmv_orig_byte);
     }
     for (_, (ret_va, ret_orig, _)) in pending_ret_bps {
         let _ = restore_int3(child.process, ret_va, ret_orig);
@@ -650,7 +986,14 @@ pub fn trace_and_unpack(sample_path: &Path, opts: &TraceOptions) -> Result<Trace
             child.process,
         )?;
         let exports = build_live_export_index(&reader, &modules, dump_base);
-        scan_iat_thunks_with_oep(&mapped_dump, &dump_layout, &exports, Some(final_oep))
+        scan_iat_thunks_with_reader(
+            &mapped_dump,
+            &dump_layout,
+            &exports,
+            Some(final_oep),
+            dump_base,
+            Some(&reader),
+        )
     } else {
         DiscoveredIat::default()
     };
@@ -686,11 +1029,20 @@ fn find_kernelbase_export(
     proc_handle: windows::Win32::Foundation::HANDLE,
     sym_name: &str,
 ) -> Option<u64> {
+    find_module_export(proc_handle, &["kernelbase.dll", "kernel32.dll"], sym_name)
+}
+
+#[cfg(windows)]
+fn find_module_export(
+    proc_handle: windows::Win32::Foundation::HANDLE,
+    dll_names: &[&str],
+    sym_name: &str,
+) -> Option<u64> {
     use crate::pe_format::{parse_exports, PeLayout};
     use crate::win_mem::{enumerate_modules, read_memory_resilient};
 
     let modules = enumerate_modules(proc_handle);
-    for target in ["kernelbase.dll", "kernel32.dll"] {
+    for &target in dll_names {
         if let Some(m) = modules.iter().find(|m| m.name.eq_ignore_ascii_case(target)) {
             let img =
                 read_memory_resilient(proc_handle, m.base, (m.size as usize).min(16 * 1024 * 1024));
@@ -707,6 +1059,22 @@ fn find_kernelbase_export(
         }
     }
     None
+}
+
+#[cfg(windows)]
+fn set_thread_hwbp(tid: u32, va: u64) -> Result<(), String> {
+    let mut ctx = read_thread_context(tid)?;
+    ctx.Dr0 = va;
+    ctx.Dr7 = (ctx.Dr7 & !0x000F_0003u64) | 0x1u64;
+    write_thread_context(tid, &ctx)
+}
+
+#[cfg(windows)]
+fn clear_thread_hwbp(tid: u32) -> Result<(), String> {
+    let mut ctx = read_thread_context(tid)?;
+    ctx.Dr0 = 0;
+    ctx.Dr7 &= !0x000F_0003u64;
+    write_thread_context(tid, &ctx)
 }
 
 #[cfg(windows)]
@@ -815,7 +1183,7 @@ fn read_thread_context(
             .map_err(|e| format!("OpenThread({tid}) failed: {e}"))?
     };
     let mut ctx = AlignedContext(CONTEXT::default());
-    ctx.0.ContextFlags = CONTEXT_FLAGS(0x0010_0003);
+    ctx.0.ContextFlags = CONTEXT_FLAGS(0x0010_0013);
     let res = unsafe { GetThreadContext(th, &mut ctx.0) };
     unsafe {
         let _ = CloseHandle(th);

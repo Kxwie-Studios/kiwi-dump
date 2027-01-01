@@ -180,6 +180,7 @@ fn yara_rule_generator_wildcards_rip_relative_x64_and_emits_iocs() {
             inline_hooks: 1,
             iat_hooks: 0,
             suspicious_threads: 0,
+            hw_breakpoint_threads: 0,
             unlinked_modules: 0,
             high_severity: 1,
             medium_severity: 0,
@@ -246,6 +247,7 @@ fn snapshot_diff_detects_new_exec_escalation_and_hooks() {
             inline_hooks: 0,
             iat_hooks: 0,
             suspicious_threads: 0,
+            hw_breakpoint_threads: 0,
             unlinked_modules: 0,
             high_severity: 0,
             medium_severity: 0,
@@ -292,6 +294,8 @@ fn snapshot_diff_detects_new_exec_escalation_and_hooks() {
         owner_module: None,
         start_symbol: None,
         rip_symbol: None,
+        hw_breakpoints: Vec::new(),
+        unbacked_stack_frames: Vec::new(),
         suspicious: true,
         reason: Some("Start address in unbacked region".to_string()),
     });
@@ -445,6 +449,7 @@ fn live_windows_trace_ep_dumps_and_rebuilds_real_pe_with_pe_lens() {
         rebuild_iat: true,
         timeout_ms: 8000,
         args: None,
+        use_hwbp: false,
         rebuild: RebuildOptions::default(),
     };
 
@@ -553,4 +558,121 @@ fn live_windows_self_scan_detects_inline_code_hook_diff() {
         inline_hook_canary(1),
         0x045D_9F3B_u32.wrapping_add(0x1337_C0DE)
     );
+}
+
+#[test]
+fn v13_iat_trampoline_hops_and_pe32_wow64_rebuild() {
+    let (mut mapped, exports) = build_synthetic_mapped_pe64();
+    let base = 0x0000_0001_4000_0000u64;
+    let va_load_lib = 0x0000_7FFB_1000_2100u64;
+
+    let stub_rva = 0x1100usize;
+    let stub2_rva = 0x1140usize;
+    mapped[stub_rva] = 0xE9;
+    let rel1 = (stub2_rva as i32) - ((stub_rva + 5) as i32);
+    write_u32_le(&mut mapped, stub_rva + 1, rel1 as u32);
+
+    mapped[stub2_rva] = 0x48;
+    mapped[stub2_rva + 1] = 0xB8;
+    write_u64_le(&mut mapped, stub2_rva + 2, va_load_lib);
+    mapped[stub2_rva + 10] = 0xFF;
+    mapped[stub2_rva + 11] = 0xE0;
+
+    write_u64_le(&mut mapped, 0x2000, base + stub_rva as u64);
+
+    let layout = PeLayout::parse(&mapped).expect("parse synthetic PE64");
+    let discovered = scan_iat_thunks(&mapped, &layout, &exports);
+    assert_eq!(discovered.total_thunks, 4);
+    assert_eq!(discovered.trampoline_hops_resolved, 1);
+
+    let mut pe32 = vec![0u8; 0x3000];
+    write_u16_le(&mut pe32, 0x00, 0x5A4D);
+    write_u32_le(&mut pe32, 0x3C, 0x80);
+    let pe = 0x80usize;
+    write_u32_le(&mut pe32, pe, 0x0000_4550);
+    let coff = pe + 4;
+    write_u16_le(&mut pe32, coff, 0x014C);
+    write_u16_le(&mut pe32, coff + 2, 2);
+    write_u16_le(&mut pe32, coff + 16, 0xE0);
+    write_u16_le(&mut pe32, coff + 18, 0x0102);
+
+    let opt = coff + 20;
+    write_u16_le(&mut pe32, opt, 0x010B);
+    write_u32_le(&mut pe32, opt + 16, 0x1000);
+    write_u32_le(&mut pe32, opt + 28, 0x0040_0000);
+    write_u32_le(&mut pe32, opt + 32, 0x1000);
+    write_u32_le(&mut pe32, opt + 36, 0x0200);
+    write_u16_le(&mut pe32, opt + 40, 6);
+    write_u16_le(&mut pe32, opt + 48, 6);
+    write_u32_le(&mut pe32, opt + 56, 0x3000);
+    write_u32_le(&mut pe32, opt + 60, 0x0400);
+    write_u16_le(&mut pe32, opt + 68, 3);
+    write_u32_le(&mut pe32, opt + 92, 16);
+
+    let sec0 = opt + 0xE0;
+    pe32[sec0..sec0 + 5].copy_from_slice(b".text");
+    write_u32_le(&mut pe32, sec0 + 8, 0x1000);
+    write_u32_le(&mut pe32, sec0 + 12, 0x1000);
+    write_u32_le(&mut pe32, sec0 + 16, 0x0200);
+    write_u32_le(&mut pe32, sec0 + 20, 0x0400);
+    write_u32_le(&mut pe32, sec0 + 36, 0x6000_0020);
+
+    let sec1 = sec0 + 40;
+    pe32[sec1..sec1 + 6].copy_from_slice(b".rdata");
+    write_u32_le(&mut pe32, sec1 + 8, 0x1000);
+    write_u32_le(&mut pe32, sec1 + 12, 0x2000);
+    write_u32_le(&mut pe32, sec1 + 16, 0x0200);
+    write_u32_le(&mut pe32, sec1 + 20, 0x0600);
+    write_u32_le(&mut pe32, sec1 + 36, 0x4000_0040);
+
+    let mut exp32 = ExportIndex::new();
+    let va_exit32 = 0x7610_1200u64;
+    let va_getp32 = 0x7610_1840u64;
+    exp32.add_synthetic_export(va_exit32, "KERNEL32.dll", Some("ExitProcess".into()), 10);
+    exp32.add_synthetic_export(va_getp32, "KERNEL32.dll", Some("GetProcAddress".into()), 11);
+
+    write_u32_le(&mut pe32, 0x2000, va_exit32 as u32);
+    write_u32_le(&mut pe32, 0x2004, va_getp32 as u32);
+    pe32[0x1000] = 0xFF;
+    pe32[0x1001] = 0x15;
+    write_u32_le(&mut pe32, 0x1002, 0x0040_2000);
+    pe32[0x1006] = 0xC3;
+
+    let l32 = PeLayout::parse(&pe32).expect("parse synthetic PE32");
+    let d32 = scan_iat_thunks(&pe32, &l32, &exp32);
+    assert_eq!(d32.total_thunks, 2);
+    assert_eq!(d32.groups.len(), 1);
+    let r32 = rebuild_pe_from_memory(&pe32, Some(&d32), &RebuildOptions::default())
+        .expect("rebuild PE32 with IAT");
+    assert!(r32.iat_rebuilt);
+    assert_eq!(r32.iat_thunks, 2);
+    assert!(r32
+        .pe_lens
+        .as_ref()
+        .is_some_and(|p| p.checksum_valid && p.import_functions == 2));
+}
+
+#[cfg(windows)]
+#[test]
+fn live_windows_trace_ep_with_hwbp_captures_oep() {
+    use kiwi_dump::tracer::{trace_and_unpack, TraceMode, TraceOptions};
+
+    let target = Path::new(r"C:\Windows\System32\where.exe");
+    if !target.exists() {
+        return;
+    }
+
+    let opts = TraceOptions {
+        mode: TraceMode::EntryPoint,
+        rebuild_iat: true,
+        timeout_ms: 8000,
+        args: None,
+        use_hwbp: true,
+        rebuild: RebuildOptions::default(),
+    };
+
+    let outcome = trace_and_unpack(target, &opts).expect("HWBP EP trace should succeed");
+    assert!(outcome.trigger_reason.contains("Dr0 hardware breakpoint"));
+    assert_ne!(outcome.captured_oep_rva, 0);
+    assert!(outcome.rebuilt.iat_rebuilt && outcome.rebuilt.iat_thunks >= 5);
 }

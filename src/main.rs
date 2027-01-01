@@ -48,7 +48,7 @@ USAGE:
   kiwi-dump ps [--json]                      List inspectable processes
   kiwi-dump scan <pid> [--json] [--html report.html] [--yara rule.yar]
   kiwi-dump dump <pid> [--base 0x...] [--oep 0x...] [--compact] [--no-iat] [--json] --out dumped.exe
-  kiwi-dump trace <sample.exe> [--args \"...\"] [--mode ep|oep] [--oep 0x...] [--compact] [--no-iat] [--timeout-ms N] [--json] --out unpacked.exe
+  kiwi-dump trace <sample.exe> [--args \"...\"] [--mode ep|oep] [--oep 0x...] [--hwbp] [--compact] [--no-iat] [--timeout-ms N] [--json] --out unpacked.exe
   kiwi-dump rebuild <raw_mem.bin> [--oep 0x...] [--compact] [--json] --out fixed.exe",
         env!("CARGO_PKG_VERSION")
     );
@@ -228,10 +228,11 @@ fn cmd_scan(args: &[String]) {
                     s.unlinked_modules
                 );
                 println!(
-                    "Hooks/Thr   : {} inline hooks, {} IAT detours, {} suspicious threads ({} total)",
+                    "Hooks/Thr   : {} inline hooks, {} IAT detours, {} suspicious threads ({} HWBP, {} total)",
                     s.inline_hooks,
                     s.iat_hooks,
                     s.suspicious_threads,
+                    s.hw_breakpoint_threads,
                     report.threads.len()
                 );
                 for a in report.anomalies.iter().filter(|a| a.severity != "INFO") {
@@ -383,6 +384,7 @@ fn cmd_trace(args: &[String]) {
     let mut mode = TraceMode::AutoOep;
     let mut compact = false;
     let mut rebuild_iat = true;
+    let mut use_hwbp = false;
     let mut timeout_ms = 8000u64;
     let mut extra_args: Option<String> = None;
     let mut as_json = false;
@@ -407,6 +409,7 @@ fn cmd_trace(args: &[String]) {
                 let raw = require_arg(args, &mut i, "--oep");
                 mode = TraceMode::ExplicitOep(parse_oep_rva(raw));
             }
+            "--hwbp" => use_hwbp = true,
             "--compact" => compact = true,
             "--no-iat" => rebuild_iat = false,
             "--json" => as_json = true,
@@ -432,6 +435,7 @@ fn cmd_trace(args: &[String]) {
         rebuild_iat,
         timeout_ms,
         args: extra_args,
+        use_hwbp,
         rebuild: RebuildOptions {
             compact,
             ..RebuildOptions::default()
@@ -479,11 +483,12 @@ fn cmd_trace(args: &[String]) {
                     res.rebuilt.pe_bytes.len()
                 );
                 println!(
-                    "IAT     : rebuilt={} ({} DLLs, {} thunks, {} RIP-relative xrefs)",
+                    "IAT     : rebuilt={} ({} DLLs, {} thunks, {} RIP-relative xrefs, {} trampoline hops)",
                     res.rebuilt.iat_rebuilt,
                     res.rebuilt.iat_dlls,
                     res.rebuilt.iat_thunks,
-                    res.discovered_iat.code_xrefs_found
+                    res.discovered_iat.code_xrefs_found,
+                    res.discovered_iat.trampoline_hops_resolved
                 );
                 if let Some(pl) = res.rebuilt.pe_lens {
                     println!(
