@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./logo.svg" width="80" height="80" alt="kiwi-dump logo" />
   <h1>kiwi-dump</h1>
-  <p><strong>Windows PE32/PE32+ memory forensics scanner, Auto-OEP unpacker, and IAT rebuilder</strong></p>
+  <p><strong>Runtime-aware Windows x64 memory forensics scanner, HWBP Auto-OEP unpacker, and IAT rebuilder</strong></p>
   <p>
     <a href="https://github.com/Kxwie-Studios/kiwi-dump/releases/latest"><img src="https://img.shields.io/github/v/release/Kxwie-Studios/kiwi-dump?style=flat-square" alt="Release" /></a>
     <a href="https://github.com/Kxwie-Studios/kiwi-dump/actions"><img src="https://img.shields.io/github/actions/workflow/status/Kxwie-Studios/kiwi-dump/ci.yml?branch=main&style=flat-square" alt="CI" /></a>
@@ -9,62 +9,75 @@
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="License: MIT" /></a>
   </p>
   <p>
-    Native-style loopback workstation UI, CLI, and Rust library for defensive Windows PE32+ memory analysis. Separates expected JIT/runtime allocations (CLR, V8, Chakra, JVM, D3D WARP, ATL) from real implants, resolves inline hook detour destinations, masks Windows 10/11 DVRT and CFG loader patches, traces packed binaries to OEP via <code>VirtualProtect</code> + <code>VirtualAlloc</code> + <code>PAGE_GUARD</code>, rebuilds <code>.kiwiiat</code>, exports relocation-safe YARA rules, and validates output with <a href="https://github.com/Kxwie-Studios/pe-lens">pe-lens</a>.
+    Separates expected Windows 11 JIT/CLR/DVRT noise from real implants, catches packed OEPs via <code>ntdll</code> hooks and <code>Dr0</code> hardware breakpoints, resolves multi-hop IAT trampolines, and validates rebuilt PEs with <a href="https://github.com/Kxwie-Studios/pe-lens">pe-lens</a>.
   </p>
   <p>
-    <a href="https://github.com/Kxwie-Studios/kiwi-dump/releases/latest">Releases</a> ·
+    <a href="https://github.com/Kxwie-Studios/kiwi-dump/releases/latest">Download Releases</a> ·
     <a href="./CHANGELOG.md">Changelog</a> ·
     <a href="./SECURITY.md">Security</a>
   </p>
 </div>
 
-## What it does
+<p align="center">
+  <img src="./docs/preview.webp" alt="kiwi-dump desktop workbench scanning Windows 11 powershell.exe as Clean 0/100 with CLR runtime profiling, process rail, and docked Hex + symbol-annotated x86_64 disassembly" width="100%" />
+</p>
 
-`kiwi-dump` starts as a loopback desktop workstation (`127.0.0.1`) or runs headless from the CLI.
+## Why kiwi-dump
+
+Naive memory scanners flag clean Windows 11 processes like `powershell.exe` and `explorer.exe` with dozens of false alerts from CLR write-barriers, V8/Chakra JIT pages, and Windows Dynamic Value Relocation Tables (DVRT). `kiwi-dump` profiles loaded runtimes first so expected JIT/loader patches drop into filterable `INFO` (`powershell.exe` scans `Clean 0/100`), while unbacked PEs, wiped headers, `Dr0`-`Dr3` hardware-breakpoint hooks, unbacked call stacks, and real inline detours alert `HIGH` with resolved detour destinations.
+
+| Tool | Best for | Trade-off |
+| --- | --- | --- |
+| **PE-sieve / HollowsHunter** | Fast CLI process hunting and dumping across all PIDs | No interactive workbench UI or Auto-OEP debugger tracer |
+| **x64dbg + Scylla** | Manual interactive unpacking of complex commercial protectors | Manual workflow, heavier setup |
+| **`kiwi-dump`** | Zero-FP runtime-aware triage UI + automated HWBP/PAGE_GUARD OEP unpacking + `.kiwiiat` rebuild | Defensive user-mode scope only (no kernel driver); Windows x64 live scanning |
+
+## Install
+
+Download `kiwi-dump-windows-x86_64.exe` (or Linux `kiwi-dump-linux-x86_64` for offline `rebuild`) from [GitHub Releases](https://github.com/Kxwie-Studios/kiwi-dump/releases/latest), or install from source:
+
+```bash
+cargo install --git https://github.com/Kxwie-Studios/kiwi-dump.git --tag v1.3.0
+```
+
+## Quick start
+
+```bash
+# Launch standalone local desktop workbench (127.0.0.1, CSRF-protected)
+kiwi-dump
+
+# List inspectable processes and run a runtime-aware forensic scan
+kiwi-dump ps
+kiwi-dump scan 4812 --html report.html --yara sample.yar
+
+# Dump a live process image and rebuild .kiwiiat (with 1-to-3 hop trampoline resolution)
+kiwi-dump dump 4812 --out dumped.exe
+
+# Trace a packed executable to OEP under Win32 debugger (or Dr0 hardware breakpoint mode)
+kiwi-dump trace packed.exe --mode oep --args "--test" --out unpacked.exe --json
+kiwi-dump trace packed.exe --oep 0x1000 --hwbp --out unpacked.exe
+
+# Offline memory-dump unmapper (Windows, Linux, macOS)
+kiwi-dump rebuild raw_mem.bin --oep 0x1000 --out fixed.exe --json
+```
+
+## How it works
 
 | Stage | Mechanism |
 | --- | --- |
-| Runtime-aware memory and thread scan | Detects loaded runtimes (`CLR`, `Chakra`, `V8`, `JVM`, `ShaderJIT`, `ATL`, `Native`) so clean Windows processes scan `Clean (0/100)` with JIT heaps and CLR write-barrier pages separated into `INFO`, while unbacked PE images, wiped headers, `gs:[0x60]` shellcode, unlinked PEB modules, active `Dr0`-`Dr3` hardware-breakpoint hooks (`HARDWARE_BREAKPOINT_HOOK`), unbacked call-stack return frames (`UNBACKED_CALL_STACK`), and suspicious threads alert `HIGH`. |
-| Detour-resolving hook diffing | Relocates each on-disk PE via `DIR_BASERELOC`, masks IAT, delay-import, CFG dispatch pointers, and DVRT v1/v2 loader patches, skips ring-0 `IMAGE_SUBSYSTEM_NATIVE` resource views, classifies CLR self-patches as `INFO`, and decodes live `E9`/`E8`/`FF 25`/`mov rax, imm64; jmp rax` hooks to resolve exact detour target modules or unbacked addresses. |
-| Auto-OEP tracing | Launches a target under `DEBUG_ONLY_THIS_PROCESS` (with optional `--args` and `--hwbp` `Dr0` mode) using `VirtualProtect`, `VirtualAlloc`, and `ntdll` (`NtProtectVirtualMemory`, `NtAllocateVirtualMemory`, `NtMapViewOfSection`) interception plus page-aligned `PAGE_GUARD` and Trap Flag re-arming (16,384 step budget), recording an ordered debugger event timeline and catching OEP in both in-image and reflective allocations. |
-| IAT reconstruction and unmapping | Resolves 4-pass multi-hop export forwarders, `api-ms-win-*` API sets, and 1-to-3 hop IAT trampoline stubs (`E9`, `EB`, `FF 25`, `mov rax/r10/r11, imm64; jmp reg`, `push+ret`), scans both PE32+ RIP-relative and PE32 WOW64 thunks, synthesizes `.kiwiiat`, recalculates PE `CheckSum`, and validates through `pe_lens::analyze_bytes` (`v2.6.0`). |
-| Diffing and YARA export | Pins a baseline scan to diff new executable allocations, protection escalations (`RW- -> RWX`), actionable hooks, and threads, and generates relocation-safe YARA rules from actionable findings only. |
-
-### Workstation UI
-
-Running `kiwi-dump` with no arguments (or `kiwi-dump ui`) binds `127.0.0.1` with a per-session `X-Kiwi-Dump-Token` header, `X-Frame-Options: DENY`, strict CSP, and a loopback `Host` allowlist. The UI uses a dense 3-pane desktop workbench layout: process rail on the left, compact single-line telemetry/mitigations bar and dense sortable tables (`Findings`, `Hooks`, `Memory`, `Modules`, `Threads`, `Trace & Unpack`, `Baseline Diff`) in the center with a toggle for filtered runtime/JIT info, and a docked bottom inspector showing side-by-side 16-byte hex + symbol-annotated x86_64 disassembly (with clickable branch targets, `Alt+Left`/`Alt+Right` navigation, and 64 KB hex/ASCII search) and byte-level disk-vs-live hook diffs.
+| Runtime-aware memory & thread scan | Profiles `CLR`, `Chakra`, `V8`, `JVM`, `ShaderJIT`, `ATL`, and `Native` runtimes so clean Windows processes scan `Clean (0/100)` while flagging unbacked PE images, wiped headers, `gs:[0x60]` shellcode, unlinked PEB modules, `Dr0`-`Dr3` hardware-breakpoint hooks (`HARDWARE_BREAKPOINT_HOOK`), and unbacked call-stack return frames (`UNBACKED_CALL_STACK`). |
+| Detour-resolving hook diffing | Relocates each on-disk PE via `DIR_BASERELOC`, masks IAT, delay-import, CFG dispatch pointers, and DVRT v1/v2 loader patches, classifies CLR self-patches as `INFO`, and decodes live `E9`/`E8`/`FF 25`/`mov rax, imm64; jmp rax` hooks to resolve exact detour target modules or unbacked addresses. |
+| Auto-OEP tracing (`--hwbp` & `ntdll`) | Launches targets under `DEBUG_ONLY_THIS_PROCESS`, hooks `VirtualProtect`, `VirtualAlloc`, and `ntdll` (`NtProtectVirtualMemory`, `NtAllocateVirtualMemory`, `NtMapViewOfSection`) alongside `PAGE_GUARD` and Trap Flag re-arming, or arms a zero-`0xCC` `Dr0` hardware breakpoint staged via `ntdll!RtlUserThreadStart` (`--hwbp`). |
+| IAT reconstruction & validation | Resolves 4-pass multi-hop export forwarders, `api-ms-win-*` API sets, and 1-to-3 hop IAT trampoline stubs (`E9`, `EB`, `FF 25`, `mov rax/r10/r11, imm64; jmp`, `push+ret`), handles both PE32+ and PE32 (WOW64) thunks, synthesizes `.kiwiiat`, and verifies output through `pe-lens` v2.6.0. |
+| Baseline diff & YARA export | Pins a baseline scan to diff new executable pages, protection escalations (`RW- -> RWX`), hooks, and threads, and generates relocation-safe YARA rules from actionable findings only. |
 
 ### Defensive scope guard
 
 `kiwi-dump` refuses Windows credential authorities, defender services, and kernel/session processes (`lsass.exe`, `lsaiso.exe`, `csrss.exe`, `smss.exe`, `wininit.exe`, `services.exe`, `winlogon.exe`, `msmpeng.exe`, `mpdefendercoreservice.exe`, `sgrmbroker.exe`, PID `<= 4`), verifies the real executable path after `OpenProcess` via `QueryFullProcessImageNameW`, and rejects UNC network paths in `trace`.
 
-## Usage
-
-```bash
-# Launch standalone desktop workbench
-kiwi-dump
-
-# List inspectable processes
-kiwi-dump ps
-
-# Run forensic scan (JSON, standalone HTML snapshot, or relocation-safe YARA rule)
-kiwi-dump scan 4812
-kiwi-dump scan 4812 --html report.html --yara sample.yar
-
-# Dump a running process image (or an unbacked PE base) and rebuild .kiwiiat
-kiwi-dump dump 4812 --out dumped.exe
-
-# Launch a packed binary under the Win32 debugger, catch OEP, dump, and rebuild IAT
-kiwi-dump trace packed.exe --mode oep --args "--test" --out unpacked.exe --json
-kiwi-dump trace packed.exe --oep 0x1000 --hwbp --out unpacked.exe
-
-# Offline memory-dump unmapper (Windows, Linux, and macOS)
-kiwi-dump rebuild raw_mem.bin --oep 0x1000 --out fixed.exe --json
-```
-
 ## Build and test
 
-Requires Rust stable (`1.80+`).
+Requires Rust `1.80+`.
 
 ```bash
 cargo clippy --all-targets -- -D warnings
